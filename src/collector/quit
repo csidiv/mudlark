@@ -1,0 +1,9 @@
+archive/
+.venv/
+.env
+secrets/
+__pycache__/
+*.pyc
+*.egg-info/
+configs/yamls
+src/collector/collector-working.py
