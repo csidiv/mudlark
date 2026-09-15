@@ -47,27 +47,9 @@ class CollectorConfig(BaseModel):
     collection_test: dict
 
 
-# use second block to change first; think about pydantic .emv ValidationError
-# def params()
-#     if query:
-#         params["query"] = query
-#     if api_key_env:
-#         params["key"] = os.environ[api_key_env]
-
-# @classmethod
-# def from_yaml(cls, path: str | Path) -> "AppConfig":
-#     data = yaml.safe_load(Path(path).read_text()) or {}
-#     if "ml_blueprint" in data:
-#         data = data["ml_blueprint"]
-#     return cls.model_validate(data)
-
 # class HtmlSelectorConfig(BaseModel):
-#     # ...
 # class JsSelectorConfig(BaseModel):
-#     # ...
 # class FileSelectorConfig(BaseModel):
-#     # ...
-#     # @fieldselector
 
 # CONFIG_MODELS: dict[str, type[BaseModel]] = {
 # "api": ApiSelectorConfig,
@@ -85,6 +67,8 @@ file_path = Path("configs/yamls/babylon-ea-flood-monitoring.yaml")
 
 # YAML ->  validated typed model. Fail loudly at the boundary - look at the blogs
 #  ↪ with selector_type, validate, return typed obj
+
+
 def load_config(file_path: str) -> CollectorConfig:
     with open(file_path, "r") as f:
         data = yaml.safe_load(f)
