@@ -1,0 +1,12 @@
+archive/
+.venv/
+.env
+secrets/
+__pycache__/
+*.pyc
+*.egg-info/
+configs/yamls
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+src/collector_mk1/labs/
+src/collector_mk1/collector-working-copy.py
