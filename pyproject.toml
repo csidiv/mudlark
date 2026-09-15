@@ -9,12 +9,29 @@ dependencies = [
     "httpx>=0.28.1",
     "playwright>=1.62.0",
     "pydantic>=2.13.5",
+    "pydantic-settings>=2.15.0",
     "pyyaml>=6.0.3",
+    "requests>=2.34.2",
+    "rich>=15.0.0",
 ]
+
+[tool.basedpyright]
+venvPath = "."
+venv = ".venv"
 
 [project.scripts]
 collector-mk1 = "collector_mk1:main"
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/collector_mk1"]
+
 [build-system]
 requires = ["uv_build>=0.12.7,<0.13.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.3.0",
+    "jupyter>=1.1.1",
+    "marimo>=0.24.2",
+]
