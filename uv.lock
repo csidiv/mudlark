@@ -406,7 +406,7 @@ wheels = [
 ]
 
 [[package]]
-name = "collector-mk1"
+name = "mudlark"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
