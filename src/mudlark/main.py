@@ -3,7 +3,7 @@
 # Selector Protocol, classes, SELECTORS dispatch,pipeline (enrich, store, record), run() orchestration, main() & entry point
 from typing import Protocol
 
-import httpx
+# import httpx
 from pydantic import BaseModel
 
 BASE_HEADERS = {
@@ -19,7 +19,7 @@ class Selector(Protocol):
 
 # ── the Selectors ──
 import subprocess
-from config import (
+from .config import (
     ApiSelectorConfig,
     load_config,
     # , resolve_auth,
@@ -83,7 +83,7 @@ class ApiSelector:
 
 # ── the pipeline stages (enrich, store, record) ──
 # ── Enrich  ──
-from config import (
+from .config import (
     CollectorConfig,
     ApiSelectorConfig,
     ProvenanceConfig,
