@@ -1,23 +1,17 @@
-# "fetch and process data"
-
-# Selector Protocol, classes, SELECTORS dispatch,pipeline (enrich, store, record), run() orchestration, main() & entry point
 from typing import Protocol
 
-# import httpx
-from pydantic import BaseModel
+# import httpx from pydantic import BaseModel
 
 BASE_HEADERS = {
     "User-Agent": "GroundBureau-Collector/0.1 (research; @groundbureau.net)"
 }
 
 
-# ── Selector shape ──
 class Selector(Protocol):
     def fetch(self, config: BaseModel, headers: dict[str, str]) -> bytes | None:
         pass
 
 
-# ── the Selectors ──
 import subprocess
 from .config import (
     ApiSelectorConfig,
@@ -60,29 +54,6 @@ class ApiSelector:
 
         return result.stdout
 
-
-# HtmlSelector - HTTPX fetches raw HTML, BeautifulSoup parses it via CSS selector (in YAML)
-# imports !
-
-# class HtmlSelector:
-#     def fetch(self, config: HtmlSelectorConfig, headers: dict[str, str]) ->
-#            ↪ bytes | None:
-#        html
-#        soup
-#        target
-#     return
-# beautifulsoup -> .select(), select_one(), .get_text()
-# httpx -> fetch -> .text vs .content, headers, timeouts
-# mdn, css selectors -> for selector patterning
-
-# JsSelector
-
-# FileSelector
-
-# StacRasterSelector
-
-# ── the pipeline stages (enrich, store, record) ──
-# ── Enrich  ──
 from .config import (
     CollectorConfig,
     ApiSelectorConfig,
@@ -118,10 +89,7 @@ def enrich(
         "selector_type": config.source.selector_type,
     }
 
-
-# StacRasterSelector rioxarray config...accounting for metadata like "bbox" "bands etc"
-
-# ── Store ──
+# Store
 from pathlib import Path
 from rich import print
 
@@ -173,10 +141,7 @@ def store(
     return archive_file
 
 
-# os later for  tempfile / os.replace for atomic writes (tempfile first, then move to final-loco)
-
-
-# ── Record ── (append provenance entry, describing 'Store' artefact)
+# Record (append provenance entry, describing 'Store' artefact)
 def record(
     entry: dict,
     stored_path: Path,
@@ -198,13 +163,11 @@ def record(
     print(f"└──────────────────────────────────")
 
 
-# ── dispatch (the orchestration: config → selector → pipeline) ──
+# Dispatch (the orchestration: config → selector → pipeline) 
 SELECTORS: dict[str, type[Selector]] = {
     "api": ApiSelector(),
 }
 
-
-# ── entry point ──
 def main() -> None:
     config = load_config("configs/yamls/babylon-ea-flood-monitoring.yaml")
 
@@ -270,6 +233,5 @@ def main() -> None:
     print("manifest exists:", manifest_path.exists())
 
 
-# ── loop deploy ──
 if __name__ == "__main__":
     main()
