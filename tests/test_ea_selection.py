@@ -19,20 +19,20 @@ WANTED = [
 
 
 def load_items() -> list[Item]:
-    """Load a fresh list of synthetic EA readings."""
     return json.loads(FIXTURE.read_text(encoding="utf-8"))["items"]
 
 
 def test_matches() -> None:
-    """Select requested readings in source order, retaining duplicates."""
     items = load_items()
     got = select_readings(items, WANTED)
 
     expected_indices = (0, 1, 3, 4)
     expected = [items[i]["@id"] for i in expected_indices]
 
+    # Two different readings from the same measurement should survive if wanted
     assert items[0]["measure"] == items[1]["measure"]
     assert items[0]["@id"] != items[1]["@id"]
+
     assert [r["@id"] for r in got] == expected
 
     for i, item in enumerate(items):
@@ -40,7 +40,6 @@ def test_matches() -> None:
 
 
 def test_identity() -> None:
-    """Return a new list without mutating the input."""
     items = load_items()
     before = deepcopy(items)
 
@@ -64,11 +63,9 @@ def test_identity() -> None:
     ],
 )
 def test_returns_empty(items: list[Item], wanted_ids: list[str]) -> None:
-    """Return no readings for empty and unmatched inputs."""
     assert select_readings(items, wanted_ids) == []
 
 
 def test_missing_measures() -> None:
-    """Raise KeyError when returned reading has no measure field."""
     with pytest.raises(KeyError, match="measure"):
         select_readings([{"value": 1.253}], WANTED)
