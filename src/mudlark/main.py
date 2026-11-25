@@ -3,17 +3,12 @@ import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from pydantic import BaseModel
-from rich import print
 from typing import Any, Protocol
 
-from mudlark.config import(
-    CollectorConfig,
-    ApiSelectorConfig,
-    ProvenanceConfig,
-    TimeFieldConfig,
-    load_config
-)
+from pydantic import BaseModel
+from rich import print
+
+from mudlark.config import ConfigBase, FileSource, HttpSource, MudlarkJob, load_config
 
 Item = dict[str, Any]
 
@@ -21,55 +16,46 @@ BASE_HEADERS = {
     "User-Agent": "GroundBureau-Collector/0.1 (research; @groundbureau.net)"
 }
 
-class Selector(Protocol):
-    def fetch(self, config: BaseModel, headers: dict[str, str]) -> bytes | None:
-        pass
 
-class ApiSelector:
-    def fetch(
-        self,
-        url: str,
-        headers: dict[str, str],
-    ) -> bytes | None:
+def fetch(self, url: str, headers: dict[str, str]) -> bytes | None:
+    command = ["curl", "-4", "-sS"]
 
-        command = ["curl", "-4", "-sS"]
-
-        for key, value in headers.items():
-            command.extend(["-H", f"{key}: {value}"])
-
+    for key, value in headers.items():
+        command.extend(["-H", f"{key}: {value}"])
         print("REQUEST:", repr(url))
-        
-        command.append(url)
 
+        command.append(url)
         print("COMMAND", command)
 
         result = subprocess.run(command, check=True, capture_output=True)
-
         return result.stdout
 
-def enrich(content: bytes, config: CollectorConfig, source_ref: str) -> dict:
+
+def enrich(content: bytes, config: MudlarkJob) -> dict:
     return {
-        "label": config.source.name,
-        "source_ref": source_ref,
+        "case": job.case,
+        "name": job.name,
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
         "byte_size": len(content),
         "checksum": hashlib.sha256(content).hexdigest(),
-        "licence": config.provenance.licence,
-        "licence_name": config.source.licence_name,
-        "case": config.case,
-        "selector_type": config.source.selector_type,
+        "licence_name": job.licence,
+        "transport": job.source.transport,
     }
 
+
 def _filing_code(config) -> str:
-    return f"gb--{config.case}//{config.source.name}"
+    return f"gb--{job.case}//{job.name}"
+
 
 def store(content: bytes, config: CollectorConfig) -> Path:
     checksum = hashlib.sha256(content).hexdigest()
 
-    archive_dir = Path(config.storage["archive_root"])
-    
-    archive_file = Path(archive_dir / config.case / f"{config.source.name}" / f"{checksum}_test.json")
-    
+    archive_dir = Path(job.archive_root)
+
+    archive_file = Path(
+        archive_dir / job.case / f"{job.source_name}" / f"{checksum}_test.json"
+    )
+
     ts = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
 
     if archive_file.exists():
@@ -77,22 +63,22 @@ def store(content: bytes, config: CollectorConfig) -> Path:
         print(f"│ {_filing_code(config)}")
         print(f"│ {ts}")
         print(f"|")
-        print(f"│ source   {config.source.name}")
+        print(f"│ source   {job.source_name}")
         print(f"│ sha256   {checksum[:16]}")
         print(f"│ [bold]⊬ held[/bold]   identical prior record on file")
         print(f"└─────────────────────────────────────────────")
-        
+
     else:
         archive_file.parent.mkdir(parents=True, exist_ok=True)
         archive_file.write_bytes(content)
 
         ts = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
-        
+
         print(f"┌─ ACQUISITION ────────────────────")
         print(f"│ {_filing_code(config)}")
         print(f"│ {ts}")
         print(f"|")
-        print(f"│ source   {config.source.name}")
+        print(f"│ source   {job.source_name}")
         print(f"│ sha256   {checksum[:16]}")
         print(f"│ [bold]⊢ filed[/bold]  {archive_file}")
         print(f"└──────────────────────────────────")
@@ -102,11 +88,12 @@ def store(content: bytes, config: CollectorConfig) -> Path:
 
     return archive_file
 
+
 def record(entry: dict, stored_path: Path, manifest_path: Path) -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
     record_entry = entry.copy()
-    
+
     record_entry["local_path"] = str(stored_path)
 
     entry_json_str = json.dumps(record_entry)
@@ -119,20 +106,14 @@ def record(entry: dict, stored_path: Path, manifest_path: Path) -> None:
     print(f"│ ledger   {manifest_path}")
     print(f"└──────────────────────────────────")
 
-SELECTORS: dict[str, type[Selector]] = {
-    "api": ApiSelector(),
-}
-
-def select_readings(items: list[Item], wanted: list[str]) -> list[Item]:
-    return[r for r in items if r["measure"].rsplit("/", 1)[-1] in wanted]
 
 def main() -> None:
-    config = load_config("configs/yamls/babylon-ea-flood-monitoring.yaml")
-    selector = SELECTORS[config.source.selector_type]
+    job = load_config(Path("../../archive/orford.yaml"))
+    selector = SELECTORS[job.source.transport]
     selected_stations = config.collection_test["stations"]
 
     selected_measure_ids = []
-    
+
     for station in config.stations:
         if station["name"] not in selected_stations:
             continue
@@ -140,11 +121,8 @@ def main() -> None:
         print(f"Selected {station['name']} for fetch...")
         selected_measure_ids.append(station["measure"]["id"])
 
-    base_url = config.source.base_url
-    endpoint = config.endpoints["latest_readings"]
-    params = config.collection_test["params"]
-
-    url = base_url + endpoint
+    url = job.source.url
+    params = job.source.params
 
     query_parts = []
 
@@ -158,19 +136,20 @@ def main() -> None:
         url = f"{url}?{'&'.join(query_parts)}"
 
     data = selector.fetch(url, BASE_HEADERS)
-    
+
     payload = json.loads(data)
-    
+
     selected_items = select_readings(payload["items"], selected_measure_ids)
 
     print(selected_items)
 
     entry = enrich(data, config, url)
+
     stored_path = store(data, config)
-    archive_root = Path(config.storage["archive_root"])
-    
+    archive_root = job.archive_root
+
     # change after collection_test
-    manifest_path = archive_root / config.case / "manifest_test.jsonl"
+    manifest_path = archive_root / job.case / "manifest_test.jsonl"
 
     record(entry, stored_path, manifest_path)
 
