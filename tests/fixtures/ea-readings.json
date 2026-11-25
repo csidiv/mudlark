@@ -1,0 +1,39 @@
+{
+  "items": [ {
+      "@id" : "https://environment.data.gov.uk/flood-monitoring/data/readings/L2007-level-tidal_level-i-15_min-mAOD/2026-09-14T07-12-31Z" ,
+      "dateTime" : "2026-09-14T07:12:31Z" ,
+      "measure" : "https://environment.data.gov.uk/flood-monitoring/id/measures/L2007-level-tidal_level-i-15_min-mAOD" ,
+      "value" : 2.412
+    }
+    , {
+      "@id" : "https://environment.data.gov.uk/flood-monitoring/data/readings/L2007-level-tidal_level-i-15_min-mAOD/2026-09-14T23-51-03Z" , 
+      "dateTime" : "2026-09-14T23:51:03Z" ,
+      "measure" : "https://environment.data.gov.uk/flood-monitoring/id/measures/L2007-level-tidal_level-i-15_min-mAOD" ,
+      "value" : 2.735
+    }
+    , {
+      "@id" : "https://environment.data.gov.uk/flood-monitoring/data/readings/E1538-level-tidal_level-i-15_min-mAOD/2026-09-14T04-50-28Z" ,
+      "dateTime" : "2026-09-14T04:50:28Z" ,
+      "measure" : "https://environment.data.gov.uk/flood-monitoring/id/measures/E1538-level-tidal_level-i-15_min-mAOD/" ,
+      "value" : 2.002
+    }
+    , {
+      "@id" : "https://environment.data.gov.uk/flood-monitoring/data/readings/E21563-level-tidal_level-i-15_min-mAOD/2026-09-14T18-19-45Z" ,
+      "dateTime" : "2026-09-14T18:19:45Z" ,
+      "measure" : "https://environment.data.gov.uk/flood-monitoring/id/measures/E21563-level-tidal_level-i-15_min-mAOD" ,
+      "value" : 1.892
+    }
+    , {
+      "@id" : "https://environment.data.gov.uk/flood-monitoring/data/readings/0006-level-tidal_level-i-15_min-mAOD/2026-09-14T18-01-08Z" ,
+      "dateTime" : "2026-09-14T18:01:08Z" ,
+      "measure" : "https://environment.data.gov.uk/flood-monitoring/id/measures/0006-level-tidal_level-i-15_min-mAOD" ,
+      "value" : 1.487
+    }
+    , {
+      "@id" : "https://environment.data.gov.uk/flood-monitoring/data/readings/L3901-level-tidal_level-i-15_min-mAOD/2026-09-14T07-12-31Z" ,
+      "dateTime" : "2026-09-14T07:12:31Z" ,
+      "measure" : "https://environment.data.gov.uk/flood-monitoring/id/measures/L3901-level-tidal_level-i-15_min-mAOD" ,
+      "value" : 2.412
+    }
+     ]
+}
