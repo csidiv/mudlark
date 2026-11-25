@@ -25,5 +25,7 @@ Tool caches
 **/.ipynb_checkpoints/
 
 # Local evidence / not ready
-configs/yamls
+configs/
 docs/
+sandbox/
+
