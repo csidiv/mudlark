@@ -1,90 +1,84 @@
 import hashlib
 import json
 import subprocess
-from datetime import datetime, timezone
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
 
-from pydantic import BaseModel
 from rich import print
 
-from mudlark.config import ConfigBase, FileSource, HttpSource, MudlarkJob, load_config
+from mudlark.config import HttpSource, MudlarkJob, load_config
 
-Item = dict[str, Any]
-
-BASE_HEADERS = {
-    "User-Agent": "GroundBureau-Collector/0.1 (research; @groundbureau.net)"
-}
+BASE_HEADERS = {"User-Agent": "GroundBureau-Mudlark/0.1 (research; @groundbureau.net)"}
 
 
-def fetch(self, url: str, headers: dict[str, str]) -> bytes | None:
+def fetch(url: str, headers: dict[str, str]) -> bytes:
     command = ["curl", "-4", "-sS"]
 
     for key, value in headers.items():
         command.extend(["-H", f"{key}: {value}"])
-        print("REQUEST:", repr(url))
 
-        command.append(url)
-        print("COMMAND", command)
+    print("REQUEST:", repr(url))
+    command.append(url)
+    print("COMMAND", command)
 
-        result = subprocess.run(command, check=True, capture_output=True)
-        return result.stdout
+    result = subprocess.run(
+        command,
+        check=True,
+        capture_output=True,
+    )
+
+    return result.stdout
 
 
-def enrich(content: bytes, config: MudlarkJob) -> dict:
+def enrich(content: bytes, job: MudlarkJob, source_ref: str) -> dict:
     return {
         "case": job.case,
         "name": job.name,
-        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "source_name": job.source_name,
+        "source_ref": source_ref,
+        "retrieved_at": datetime.now(UTC).isoformat(),
         "byte_size": len(content),
         "checksum": hashlib.sha256(content).hexdigest(),
-        "licence_name": job.licence,
+        "licence": job.licence,
+        "licence_url": str(job.licence_url),
         "transport": job.source.transport,
     }
 
 
-def _filing_code(config) -> str:
+def filing_code(job: MudlarkJob) -> str:
     return f"gb--{job.case}//{job.name}"
 
 
-def store(content: bytes, config: CollectorConfig) -> Path:
+def store(content: bytes, job: MudlarkJob) -> Path:
     checksum = hashlib.sha256(content).hexdigest()
 
-    archive_dir = Path(job.archive_root)
-
-    archive_file = Path(
-        archive_dir / job.case / f"{job.source_name}" / f"{checksum}_test.json"
-    )
+    archive_file = job.archive_root / job.case / job.source_name / f"{checksum}.json"
 
     ts = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
 
     if archive_file.exists():
-        print(f"┌─ ALREADY IN CUSTODY ────────────────────────")
-        print(f"│ {_filing_code(config)}")
+        print("┌─ ALREADY IN CUSTODY ────────────────────────")
+        print(f"│ {filing_code(job)}")
         print(f"│ {ts}")
-        print(f"|")
+        print("|")
         print(f"│ source   {job.source_name}")
         print(f"│ sha256   {checksum[:16]}")
-        print(f"│ [bold]⊬ held[/bold]   identical prior record on file")
-        print(f"└─────────────────────────────────────────────")
+        print("│ [bold]⊬ held[/bold]   identical prior record on file")
+        print("└─────────────────────────────────────────────")
 
     else:
         archive_file.parent.mkdir(parents=True, exist_ok=True)
         archive_file.write_bytes(content)
 
-        ts = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
-
-        print(f"┌─ ACQUISITION ────────────────────")
-        print(f"│ {_filing_code(config)}")
+        print("┌─ ACQUISITION ────────────────────")
+        print(f"│ {filing_code(job)}")
         print(f"│ {ts}")
-        print(f"|")
+        print("|")
         print(f"│ source   {job.source_name}")
         print(f"│ sha256   {checksum[:16]}")
         print(f"│ [bold]⊢ filed[/bold]  {archive_file}")
-        print(f"└──────────────────────────────────")
-
-        archive_file.parent.mkdir(parents=True, exist_ok=True)
-        archive_file.write_bytes(content)
+        print("└──────────────────────────────────")
 
     return archive_file
 
@@ -101,63 +95,49 @@ def record(entry: dict, stored_path: Path, manifest_path: Path) -> None:
     with manifest_path.open("a", encoding="utf-8") as f:
         f.write(entry_json_str + "\n")
 
-    print(f"┌─ MANIFEST ───────────────────────")
+    print("┌─ MANIFEST ───────────────────────")
     print(f"│ recorded {stored_path.name}")
     print(f"│ ledger   {manifest_path}")
-    print(f"└──────────────────────────────────")
+    print("└──────────────────────────────────")
 
 
-def main() -> None:
-    job = load_config(Path("../../archive/orford.yaml"))
-    selector = SELECTORS[job.source.transport]
-    selected_stations = config.collection_test["stations"]
+def main(config_path: Path) -> None:
+    job = load_config(config_path)
 
-    selected_measure_ids = []
+    if isinstance(job.source, HttpSource):
+        url = str(job.source.url)
+        params = job.source.params
 
-    for station in config.stations:
-        if station["name"] not in selected_stations:
-            continue
+        query_parts = []
 
-        print(f"Selected {station['name']} for fetch...")
-        selected_measure_ids.append(station["measure"]["id"])
+        for key, value in params.items():
+            if value == "":
+                query_parts.append(key)
+            else:
+                query_parts.append(f"{key}={value}")
 
-    url = job.source.url
-    params = job.source.params
+        if query_parts:
+            url = f"{url}?{'&'.join(query_parts)}"
 
-    query_parts = []
+        data = fetch(url, BASE_HEADERS)
+        source_ref = url
 
-    for key, value in params.items():
-        if value == "":
-            query_parts.append(key)
-        else:
-            query_parts.append(f"{key}={value}")
+    else:
+        raise NotImplementedError(f"Unsupported transport: {job.source.transport}")
 
-    if query_parts:
-        url = f"{url}?{'&'.join(query_parts)}"
+    entry = enrich(data, job, source_ref)
+    stored_path = store(data, job)
 
-    data = selector.fetch(url, BASE_HEADERS)
-
-    payload = json.loads(data)
-
-    selected_items = select_readings(payload["items"], selected_measure_ids)
-
-    print(selected_items)
-
-    entry = enrich(data, config, url)
-
-    stored_path = store(data, config)
-    archive_root = job.archive_root
-
-    # change after collection_test
-    manifest_path = archive_root / job.case / "manifest_test.jsonl"
+    manifest_path = job.archive_root / job.case / "manifest.jsonl"
 
     record(entry, stored_path, manifest_path)
 
-    print("stored_path:", stored_path)
-    print("stored exists:", stored_path.exists())
-    print("manifest_path:", manifest_path)
-    print("manifest exists:", manifest_path.exists())
+    print("stored exists?", stored_path.exists())
+    print("manifest exists?", manifest_path.exists())
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        sys.exit("Usage: python -m mudlark.main <config-path>")
+
+    main(Path(sys.argv[1]))
