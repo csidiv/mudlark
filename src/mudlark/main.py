@@ -1,10 +1,10 @@
 import hashlib
-import httpx
 import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 from rich import print
 from rich.console import Console
 
@@ -36,15 +36,22 @@ def fetch(client: httpx.Client, src: HttpSource) -> tuple[str, bytes]:
     return str(response.url), response.content
 
 
-def enrich(data: bytes, job: MudlarkJob, source_ref: str) -> dict:
+def enrich(
+    job: MudlarkJob,
+    source_ref: str,
+    digest: str,
+    byte_size: int,
+    retrieved_at: datetime,
+) -> dict:
+
     return {
         "case": job.case,
         "name": job.name,
         "source_name": job.source_name,
         "source_ref": source_ref,
-        "retrieved_at": datetime.now(UTC).isoformat(),
-        "byte_size": len(data),
-        "digest": hashlib.sha256(data).hexdigest(),
+        "retrieved_at": retrieved_at.isoformat(),
+        "byte_size": byte_size,
+        "digest": digest,
         "licence": job.licence,
         "licence_url": str(job.licence_url),
         "transport": job.source.transport,
@@ -55,8 +62,9 @@ def filing_code(job: MudlarkJob) -> str:
     return f"gb--{job.case}//{job.name}"
 
 
-def store(data: bytes, job: MudlarkJob) -> Path:
+def store(data: bytes, job: MudlarkJob) -> tuple[Path, str, int]:
     digest = hashlib.sha256(data).hexdigest()
+    byte_size = len(data)
 
     path = job.archive_root / job.case / job.source_name / f"{digest}.json"
 
@@ -85,7 +93,7 @@ def store(data: bytes, job: MudlarkJob) -> Path:
         print(f"│ [bold]⊢ filed[/bold]  {path}")
         print("└──────────────────────────────────────────────────────")
 
-    return path
+    return path, digest, byte_size
 
 
 def record(entry: dict, path: Path, manifest: Path) -> None:
@@ -115,8 +123,20 @@ def main(cfg_path: Path) -> None:
     else:
         raise NotImplementedError(f"Unsupported transport: {job.source.transport}")
 
-    entry = enrich(data, job, source_ref)
-    path = store(data, job)
+    retrieved_at = datetime.now(UTC)
+
+    print(f"data: {type(data).__name__}, {data!r}")
+    print(f"source_ref: {type(source_ref).__name__}, {source_ref!r}")
+
+    path, digest, byte_size = store(data, job)
+
+    entry = enrich(
+        job=job,
+        source_ref=source_ref,
+        digest=digest,
+        byte_size=byte_size,
+        retrieved_at=retrieved_at,
+    )
 
     manifest = job.archive_root / job.case / "manifest.jsonl"
 

@@ -1,11 +1,13 @@
 import hashlib
 import json
 import os
-import pytest
 import time
-
+from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
+import mudlark.main as m
 from mudlark.config import MudlarkJob
 from mudlark.main import enrich, record, store
 
@@ -34,11 +36,20 @@ def job(tmp_path: Path) -> MudlarkJob:
 def test_manifest_digest(job: MudlarkJob):
     data = b'{"items": []}'
     source_ref = str(job.source.url)
+    retrieved_at = datetime.now(UTC)
 
-    entry = enrich(data, job, source_ref)
-    path = store(data, job)
+    path, digest, byte_size = store(data, job)
+
+    entry = enrich(
+        job=job,
+        source_ref=source_ref,
+        digest=digest,
+        byte_size=byte_size,
+        retrieved_at=retrieved_at,
+    )
 
     manifest = job.archive_root / job.case / "manifest.jsonl"
+
     record(entry, path, manifest)
 
     stored = path.read_bytes()
@@ -48,19 +59,20 @@ def test_manifest_digest(job: MudlarkJob):
     assert row["digest"] == hashlib.sha256(stored).hexdigest()
     assert Path(row["local_path"]) == path
     assert row["byte_size"] == len(stored)
+    assert row["retrieved_at"] == retrieved_at.isoformat()
     assert path.stem == row["digest"]
 
 
 def test_same_payloads(job: MudlarkJob):
     data = b'{"items": []}'
 
-    first = store(data, job)
+    first, _, _ = store(data, job)
     first_ts = time.time() - 42069
     os.utime(first, (first_ts, first_ts))
 
     old_ts = first.stat().st_mtime_ns
 
-    second = store(data, job)
+    second, _, _ = store(data, job)
 
     assert first == second, f"first: {first}\nsecond: {second}\n"
 
@@ -78,8 +90,8 @@ def test_diff_payloads(job: MudlarkJob):
     a = b'{"level": 1}'
     b = b'{"level": 2}'
 
-    first = store(a, job)
-    second = store(b, job)
+    first, _, _ = store(a, job)
+    second, _, _ = store(b, job)
 
     assert first != second
     assert first.read_bytes() == a
@@ -87,3 +99,24 @@ def test_diff_payloads(job: MudlarkJob):
 
     assert first.stem == hashlib.sha256(a).hexdigest()
     assert second.stem == hashlib.sha256(b).hexdigest()
+
+
+def test_main(job: MudlarkJob, monkeypatch):
+    data = b'{"level": 42}'
+    source_ref = str(job.source.url)
+
+    monkeypatch.setattr(m, "load_config", lambda _: job)
+    monkeypatch.setattr(m, "fetch", lambda *args, **kwargs: (source_ref, data))
+
+    m.main(Path("blah.yaml"))
+
+    manifest = job.archive_root / job.case / "manifest.jsonl"
+    row = json.loads(manifest.read_text(encoding="utf-8"))
+
+    path = Path(row["local_path"])
+
+    assert path.read_bytes() == data
+    assert row["digest"] == hashlib.sha256(data).hexdigest()
+    assert row["byte_size"] == len(data)
+    assert row["source_ref"] == source_ref
+    assert path.stem == row["digest"]
