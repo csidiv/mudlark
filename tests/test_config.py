@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from mudlark.config import FileSource, HttpSource, MudlarkJob, load_config
 
-URL = "https://example.org/measurements"
+URL = "https://example.test/measurements"
 JOBS = Path("configs/jobs/babylon")
 
 
