@@ -115,3 +115,12 @@ def test_existing_jobs(name):
     assert isinstance(job.source, HttpSource)
     assert job.case == "babylon-build-it-so"
     assert not job.archive_root.is_absolute()
+
+
+@pytest.mark.parametrize("name", ("../elsewhere", "/tmp", ""))
+def test_archive_name(job: MudlarkJob, name: str):
+    data = job.model_dump()
+
+    for field in ("case", "source_name"):
+        with pytest.raises(ValidationError):
+            MudlarkJob.model_validate({**data, field: name})
