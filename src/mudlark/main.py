@@ -1,6 +1,11 @@
 import hashlib
 import json
+import os
+import stat
 import sys
+import tempfile
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +21,9 @@ console = Console(stderr=True, highlight=False)
 BASE_HEADERS = {"User-Agent": "GroundBureau-Mudlark/0.1 (research; @groundbureau.net)"}
 
 HASH_CHUNK_BYTES = 1024 * 1024
+STREAM_CHUNK_BYTES = 1024 * 1024
+
+ARCHIVE_SUFFIX = ".json"
 
 
 @dataclass(frozen=True)
@@ -34,7 +42,18 @@ class DigestMismatch:
 type VerificationResult = Verified | DigestMismatch
 
 
-# Text wrapping function for terminal multiplexer planes
+# Capture retrival completion before archive publication.
+class Timed:
+    def __init__(self, chunks: Iterable[bytes]) -> None:
+        self._chunks = chunks
+        self.retrieved_at: datetime | None = None
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._chunks
+        self.retrieved_at = datetime.now(UTC)
+
+
+# Keep wrapped values inside slip.
 def print_wrapped(prefix: str | Text, value: Text) -> None:
     if isinstance(prefix, str):
         prefix = Text(prefix)
@@ -43,7 +62,7 @@ def print_wrapped(prefix: str | Text, value: Text) -> None:
         console.print(Text.assemble(prefix, value), soft_wrap=True)
         return
 
-    continuation = "|" if prefix.plain.startswith("|") else " "
+    continuation = "│" if prefix.plain.startswith("│") else " "
     continuation = continuation.ljust(prefix.cell_len)
 
     width = max(1, console.width - prefix.cell_len)
@@ -57,34 +76,49 @@ def print_wrapped(prefix: str | Text, value: Text) -> None:
         )
 
 
-def fetch(client: httpx.Client, src: HttpSource) -> tuple[str, bytes]:
-    request = client.build_request(
-        src.method,
-        str(src.url),
-        params=src.params or None,
-        timeout=src.timeout_s,
-    )
+@contextmanager
+def fetch(
+    client: httpx.Client,
+    src: HttpSource,
+) -> Generator[tuple[str, Iterator[bytes], int | None], None, None]:
+    console.print(f"→ request     {src.method}")
 
-    console.print(f"→ request     {request.method}")
+    with ExitStack() as stack:
+        with console.status("digging", spinner="bouncingBall"):
+            response = stack.enter_context(
+                client.stream(
+                    src.method,
+                    str(src.url),
+                    params=src.params or None,
+                    headers={"Accept-Encoding": "identity"},
+                    timeout=src.timeout_s,
+                    follow_redirects=src.follow_redirects,
+                )
+            )
 
-    with console.status("digging", spinner="bouncingBall"):
-        response = client.send(request, follow_redirects=src.follow_redirects)
-
-    console.print(
-        Text.assemble(
-            f"← response     {response.status_code}",
-            (f" / {response.http_version}", "dim"),
+        console.print(
+            Text.assemble(
+                f"← response     {response.status_code}",
+                (f" / {response.http_version}", "dim"),
+            )
         )
-    )
 
-    print()
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP request failed: {response.status_code}")
 
-    try:
-        response.raise_for_status()
-    except httpx.HTTPStatusError:
-        raise RuntimeError(f"HTTP request failed: {response.status_code}") from None
+        encoding = response.headers.get("Content-Encoding", "identity").lower()
 
-    return str(response.url), response.content
+        if encoding != "identity":
+            raise RuntimeError(f"unexpected content encoding: {encoding}")
+
+        length = response.headers.get("Content-Length")
+        expected_size = int(length) if length is not None else None
+
+        yield (
+            str(response.url),
+            response.iter_bytes(chunk_size=STREAM_CHUNK_BYTES),
+            expected_size,
+        )
 
 
 def enrich(
@@ -112,6 +146,7 @@ def filing_code(job: MudlarkJob) -> str:
     return f"gb--{job.case}//{job.name}"
 
 
+# Hash existing material.
 def hash_file(path: Path) -> str:
     h = hashlib.sha256()
 
@@ -129,32 +164,98 @@ def verify_digest(path: Path, expected: str) -> VerificationResult:
     return Verified(path=path, digest=actual)
 
 
-def store(data: bytes, job: MudlarkJob) -> tuple[Path, str, int]:
-    digest = hashlib.sha256(data).hexdigest()
-    byte_size = len(data)
+def store(
+    chunks: Iterable[bytes],
+    job: MudlarkJob,
+    *,
+    max_bytes: int | None = None,
+    expected_size: int | None = None,
+) -> tuple[Path, str, int]:
+    if max_bytes is not None and max_bytes < 0:
+        raise ValueError("max_bytes cannot be negative")
 
-    path = job.archive_root / job.case / job.source_name / f"{digest}.json"
+    if expected_size is not None and expected_size < 0:
+        raise ValueError("expected_size cannot be negative")
+
+    if (
+        max_bytes is not None
+        and expected_size is not None
+        and expected_size > max_bytes
+    ):
+        raise ValueError(f"input exceeds {max_bytes} bytes")
+
+    directory = job.archive_root / job.case / job.source_name
+    directory.mkdir(parents=True, exist_ok=True)
+
+    h = hashlib.sha256()
+    byte_size = 0
+
+    # Stage with archive so publication stays on one filesystem.
+    stage = tempfile.NamedTemporaryFile(
+        "wb", dir=directory, prefix=".stage-", delete=False
+    )
+    stage_path = Path(stage.name)
+
+    try:
+        with stage:
+            for chunk in chunks:
+                n = len(chunk)
+
+                if max_bytes is not None and byte_size + n > max_bytes:
+                    raise ValueError(f"input exceeds {max_bytes} bytes")
+
+                if stage.write(chunk) != n:
+                    raise OSError(f"short write to {stage_path}")
+
+                h.update(chunk)
+                byte_size += n
+
+        if expected_size is not None and byte_size != expected_size:
+            raise ValueError(
+                f"size mismatch: expected {expected_size}, got {byte_size}"
+            )
+
+        console.print(f"[bold]↓ touchdown. {byte_size:,} bytes[/bold]")
+
+        # Determine permanent archival address once input is exhausted.
+        digest = h.hexdigest()
+        path = directory / f"{digest}{ARCHIVE_SUFFIX}"
+
+        # Publish without replacing anything in custody.
+        try:
+            os.link(stage_path, path)
+
+        except FileExistsError:
+            info = path.lstat()
+
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(
+                    f"archive entry is not a regular file: {path}"
+                ) from None
+
+            if info.st_size != byte_size:
+                raise RuntimeError(
+                    f"archive size mismatch for {path}: "
+                    f"expected {byte_size}, got {info.st_size}"
+                ) from None
+
+            result = verify_digest(path, digest)
+
+            if isinstance(result, DigestMismatch):
+                raise RuntimeError(
+                    f"digest mismatch for {result.path}: "
+                    f"expected {result.expected}, got {result.actual}"
+                ) from None
+
+            held = True
+
+        else:
+            held = False
+
+    finally:
+        stage_path.unlink(missing_ok=True)
 
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
-
-    held = path.exists()
-
-    if held:
-        if path.stat().st_size != byte_size:
-            raise RuntimeError(f"archive size mismatch: {path}")
-
-        match verify_digest(path, digest):
-            case DigestMismatch(path=p, expected=exp, actual=act):
-                raise RuntimeError(
-                    f"digest mismatch for {p}: expected {exp}, got {act}"
-                )
-
-            case Verified():
-                pass
-
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
 
     title = " IN CUSTODY" if held else " ACQUISITION"
     status = "⊬ held" if held else "⊢ filed"
@@ -217,20 +318,26 @@ def record(entry: dict, path: Path, manifest: Path) -> None:
 
 def main(cfg_path: Path) -> None:
     job = load_config(cfg_path)
+    src = job.source
 
-    if isinstance(job.source, HttpSource):
-        with httpx.Client(headers=BASE_HEADERS) as client:
-            source_ref, data = fetch(client, job.source)
-    else:
-        raise NotImplementedError(f"unsupported transport: {job.source.transport}")
+    if not isinstance(src, HttpSource):
+        raise NotImplementedError(f"unsupported transport: {src.transport}")
 
-    retrieved_at = datetime.now(UTC)
+    with httpx.Client(headers=BASE_HEADERS) as client:
+        with fetch(client, src) as (source_ref, chunks, expected_size):
+            timed = Timed(chunks)
 
-    console.print(
-        f"[bold]↓ touchdown. {len(data):,} bytes[/bold]",
-    )
+            path, digest, byte_size = store(
+                timed,
+                job,
+                max_bytes=src.max_bytes,
+                expected_size=expected_size,
+            )
 
-    path, digest, byte_size = store(data, job)
+    retrieved_at = timed.retrieved_at
+
+    if retrieved_at is None:
+        raise RuntimeError("store returned without exhausting input")
 
     entry = enrich(
         job=job,

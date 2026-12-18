@@ -13,7 +13,7 @@ ArchiveName = Annotated[
 ]
 
 
-# Catch typos at load time, job is read-only once loaded
+# Catch typos at load time, job is read-only once loaded.
 class ConfigBase(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -28,8 +28,11 @@ class HttpSource(ConfigBase):
     timeout_s: float = Field(default=30.0, gt=0)
     follow_redirects: bool = False
 
+    # Cumulative decoded byte budget, per download.
+    max_bytes: int = Field(default=1024**3, gt=0)
 
-# Local acquisition to come
+
+# Local file acquisitions TBD.
 class FileSource(ConfigBase):
     transport: Literal["file"]
     path: Path

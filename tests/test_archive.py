@@ -1,18 +1,19 @@
 import hashlib
 import json
 import os
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
 import mudlark.main as m
-from mudlark.config import MudlarkJob
+from mudlark.config import HttpSource, MudlarkJob
 from mudlark.main import (
     HASH_CHUNK_BYTES,
     DigestMismatch,
     Verified,
-    enrich,
     hash_file,
     record,
     store,
@@ -30,105 +31,51 @@ SIZES = [
 ]
 
 
-# Check bytes, address, digest and fetch.
-def test_manifest_digest(job: MudlarkJob):
-    data = b'{"items": []}'
-    source_ref = str(job.source.url)
-    retrieved_at = datetime(2026, 1, 1, tzinfo=UTC)
+class ChunkedByteStream(httpx.SyncByteStream):
+    def __init__(self, chunks: list[bytes], fail_at: int | None = None):
+        self._chunks = chunks
+        self._fail_at = fail_at
+        self.closed = False
 
-    path, digest, byte_size = store(data, job)
+    def __iter__(self) -> Iterator[bytes]:
+        for i, chunk in enumerate(self._chunks):
+            if i == self._fail_at:
+                raise httpx.ReadError("stream interrupted")
 
-    entry = enrich(
-        job=job,
-        source_ref=source_ref,
-        digest=digest,
-        byte_size=byte_size,
-        retrieved_at=retrieved_at,
-    )
+            yield chunk
 
-    manifest = job.archive_root / job.case / "manifest.jsonl"
-
-    record(entry, path, manifest)
-
-    stored = path.read_bytes()
-    row = json.loads(manifest.read_text(encoding="utf-8").splitlines()[-1])
-
-    assert stored == data
-    assert row["digest"] == hashlib.sha256(stored).hexdigest()
-    assert Path(row["local_path"]) == path
-    assert row["byte_size"] == len(stored)
-    assert row["retrieved_at"] == retrieved_at.isoformat()
-    assert path.stem == row["digest"]
+    def close(self) -> None:
+        self.closed = True
 
 
-def test_same_payloads(job: MudlarkJob):
-    data = b'{"items": []}'
+# Substitute network
+def _patch_http(
+    monkeypatch: pytest.MonkeyPatch,
+    job: MudlarkJob,
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    real_client = httpx.Client
 
-    first, _, _ = store(data, job)
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
 
-    ts = 1_700_042_069
-    os.utime(first, (ts, ts))
-
-    # Old mtime for rewrite.
-    old_ts = first.stat().st_mtime_ns
-
-    second, _, _ = store(data, job)
-
-    assert first == second
-    assert first.read_bytes() == data
-
-    new_ts = second.stat().st_mtime_ns
-
-    assert new_ts == old_ts, f"File's mtime has changed from {old_ts} to {new_ts}"
-
-
-# Check later acquisition doesn't overwrite earlier one (diff bytes, diff addresses etc.).
-def test_diff_payloads(job: MudlarkJob):
-    a = b'{"level": 1}'
-    b = b'{"level": 2}'
-
-    first, _, _ = store(a, job)
-    second, _, _ = store(b, job)
-
-    assert first != second
-    assert first.read_bytes() == a
-    assert second.read_bytes() == b
-
-    assert first.stem == hashlib.sha256(a).hexdigest()
-    assert second.stem == hashlib.sha256(b).hexdigest()
-
-
-# Offline acquition path test; stubbed inputs.
-def test_main(job: MudlarkJob, monkeypatch, capsys):
-    data = b'{"level": 42}'
-    source_ref = str(job.source.url)
-
+    monkeypatch.setattr(m.httpx, "Client", client_factory)
     monkeypatch.setattr(m, "load_config", lambda _: job)
-    monkeypatch.setattr(m, "fetch", lambda *args, **kwargs: (source_ref, data))
 
-    m.main(Path("job.yaml"))
+    # Incremental writes without large fixtures
+    monkeypatch.setattr(m, "STREAM_CHUNK_BYTES", 3)
 
+
+def _assert_unfiled(job: MudlarkJob) -> None:
+    directory = job.archive_root / job.case / job.source_name
     manifest = job.archive_root / job.case / "manifest.jsonl"
-    row = json.loads(manifest.read_text(encoding="utf-8"))
 
-    path = Path(row["local_path"])
-
-    assert path.read_bytes() == data
-    assert row["digest"] == hashlib.sha256(data).hexdigest()
-    assert row["byte_size"] == len(data)
-    assert row["source_ref"] == source_ref
-    assert path.stem == row["digest"]
-
-    # Regression test for removed debug statements (expand to URL redaction
-    # and auth request testing during when writing def resolve_auth).
-    captured = capsys.readouterr()
-    output = captured.out + captured.err
-
-    assert repr(data) not in output
-    assert source_ref not in output
+    assert not manifest.exists()
+    assert not directory.exists() or not list(directory.iterdir())
 
 
-# Test for empty input keys, variable chunk sizes and multiple reads.
+# Hash files across read buf boundaries, inc. empty files.
 @pytest.mark.parametrize("n", SIZES)
 def test_hash_file(tmp_path, n: int):
     pattern = bytes(range(256))
@@ -140,8 +87,7 @@ def test_hash_file(tmp_path, n: int):
     assert hash_file(path) == hashlib.sha256(data).hexdigest()
 
 
-# Verification *should* be able to distinguish between intact data
-# and a mistmatch.
+# Verification compares content with expected identity.
 def test_verify_digest(tmp_path: Path):
     data = b"mudlark"
 
@@ -155,6 +101,42 @@ def test_verify_digest(tmp_path: Path):
     assert verify_digest(path, uh_oh) == DigestMismatch(path, uh_oh, digest)
 
 
+# Identical content retains address, regardless of chunk boundaries
+def test_same_payloads(job: MudlarkJob):
+    data = b'{"items": []}'
+
+    first, digest, byte_size = store((data,), job)
+
+    ts = 1_700_042_069
+    os.utime(first, (ts, ts))
+
+    # Old mtime for rewrite.
+    old_ts = first.stat().st_mtime_ns
+
+    second = store(iter((data[:5], data[5:])), job)
+
+    assert second == (first, digest, byte_size)
+    assert first.read_bytes() == data
+    assert first.stat().st_mtime_ns == old_ts
+    assert list(first.parent.iterdir()) == [first]
+
+
+# Check later acquisition doesn't overwrite earlier one (diff bytes, diff addresses etc.).
+def test_diff_payloads(job: MudlarkJob):
+    a = b'{"level": 1}'
+    b = b'{"level": 2}'
+
+    first, _, _ = store((a,), job)
+    second, _, _ = store((b,), job)
+
+    assert first != second
+    assert first.read_bytes() == a
+    assert second.read_bytes() == b
+
+    assert first.stem == hashlib.sha256(a).hexdigest()
+    assert second.stem == hashlib.sha256(b).hexdigest()
+
+
 # Catch size/digest mismatches without tampering with evidence
 @pytest.mark.parametrize(
     ("corrupt", "err"),
@@ -164,13 +146,35 @@ def test_verify_digest(tmp_path: Path):
     ),
 )
 def test_corrupt_dupe(job, corrupt, err):
-    path, _, _ = store(b"abc", job)
+    path, _, _ = store((b"abc",), job)
     path.write_bytes(corrupt)
 
     with pytest.raises(RuntimeError, match=err):
-        store(b"abc", job)
+        store((b"abc",), job)
 
     assert path.read_bytes() == corrupt
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    (
+        (),  # Empty input handling
+        (b"mudlark",),  # Single-chunk
+        (b"mud", b"lark"),  # Incremental consumption
+        (b"mud", b"", b"lark"),  # Empty chunks *shouldn't* terminate consumption
+    ),
+)
+def test_store_chunks(job: MudlarkJob, chunks: tuple[bytes, ...]):
+    data = b"".join(chunks)
+
+    path, digest, byte_size = store(iter(chunks), job)
+
+    assert path.read_bytes() == data
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert byte_size == len(data)
+    assert path.stem == digest
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_record(tmp_path):
@@ -194,3 +198,220 @@ def test_record(tmp_path):
 
     assert "local_path" not in first
     assert "local_path" not in second
+
+
+def test_interrupted_input(job: MudlarkJob):
+    def chunks() -> Iterator[bytes]:
+        yield b"mud"
+        raise OSError("source interrupted")
+
+    with pytest.raises(OSError, match="source interrupted"):
+        store(chunks(), job)
+
+    _assert_unfiled(job)
+
+
+# lstat reg test
+def test_symlink_dupe(job: MudlarkJob):
+    data = b"mudlark"
+    path, _, _ = store((data,), job)
+
+    target = path.with_name("target.bin")
+    path.rename(target)
+    path.symlink_to(target)
+
+    with pytest.raises(RuntimeError, match="not a regular file"):
+        store((data,), job)
+
+    assert path.is_symlink()
+    assert target.read_bytes() == data
+
+
+# Check both sides of byte limit.
+def test_max_bytes(job: MudlarkJob):
+    chunks = (b"abc", b"def")
+
+    with pytest.raises(ValueError, match="input exceeds"):
+        store(chunks, job, max_bytes=5)
+
+    _assert_unfiled(job)
+
+    path, _, byte_size = store(chunks, job, max_bytes=6)
+
+    assert byte_size == 6
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == b"abcdef"
+
+
+# Offline acquition path test; stubbed inputs.
+def test_main(job: MudlarkJob, monkeypatch, capsys):
+    src = job.source
+    assert isinstance(src, HttpSource)
+
+    data = b'{"level": 42}'
+    digest = hashlib.sha256(data).hexdigest()
+    source_ref = str(src.url)
+
+    stream = ChunkedByteStream((data[:5], data[5:]))
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("Accept-Encoding") == "identity"
+        assert req.method == src.method
+
+        return httpx.Response(
+            200,
+            headers={"Content-Length": str(len(data))},
+            stream=stream,
+        )
+
+    _patch_http(monkeypatch, job, handler)
+
+    before = datetime.now(UTC)
+    m.main(Path("job.yaml"))
+    after = datetime.now(UTC)
+
+    manifest = job.archive_root / job.case / "manifest.jsonl"
+    row = json.loads(manifest.read_text(encoding="utf-8"))
+
+    path = Path(row["local_path"])
+    retrieved_at = datetime.fromisoformat(row["retrieved_at"])
+
+    assert path.read_bytes() == data
+    assert row["digest"] == digest
+    assert row["byte_size"] == len(data)
+    assert row["source_ref"] == source_ref
+    assert path.stem == digest
+    assert before <= retrieved_at <= after
+
+    assert list(path.parent.iterdir()) == [path]
+    assert stream.closed
+
+    # Reg test for removed debug statements (expand to URL redaction
+    # and auth request testing during when writing def resolve_auth).
+    captured = capsys.readouterr()
+
+    assert captured.out == ""
+    assert data.decode() not in captured.err
+    assert source_ref not in captured.err
+
+
+# Rejected/incomplete responses should not enter custody
+@pytest.mark.parametrize(
+    ("status", "headers", "fail_at", "error", "err"),
+    (
+        (404, {}, None, RuntimeError, "HTTP request failed: 404"),
+        (206, {}, None, RuntimeError, "HTTP request failed: 206"),
+        (
+            200,
+            {"Content-Length": "100"},
+            None,
+            ValueError,
+            "size mismatch",
+        ),
+        (
+            200,
+            {"Content-Encoding": "gzip"},
+            None,
+            RuntimeError,
+            "unexpected content encoding",
+        ),
+        (200, {}, 1, httpx.ReadError, "stream interrupted"),
+    ),
+)
+def test_http_failures(
+    job: MudlarkJob,
+    monkeypatch,
+    capsys,
+    status,
+    headers,
+    fail_at,
+    error,
+    err,
+):
+    stream = ChunkedByteStream((b"mud", b"lark"), fail_at)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            headers=headers,
+            stream=stream,
+        )
+
+    _patch_http(monkeypatch, job, handler)
+
+    with pytest.raises(error, match=err):
+        m.main(Path("job.yaml"))
+
+    _assert_unfiled(job)
+
+    assert stream.closed
+    assert "LEDGER" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "headers",
+    (
+        {},
+        {"Content-Length": "6"},
+    ),
+)
+def test_http_download_limit(job: MudlarkJob, monkeypatch, headers):
+    src = job.source
+    assert isinstance(src, HttpSource)
+
+    src = src.model_copy(update={"max_bytes": 4})
+    job = job.model_copy(update={"source": src})
+
+    stream = ChunkedByteStream((b"ab", b"cd", b"ef"))
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    _patch_http(monkeypatch, job, handler)
+
+    with pytest.raises(ValueError, match="input exceeds 4 bytes"):
+        m.main(Path("job.yaml"))
+
+    _assert_unfiled(job)
+
+    assert stream.closed
+
+
+def test_publish_failure(job: MudlarkJob, monkeypatch, capsys):
+    def boom(*_args, **_kwargs):
+        raise PermissionError("link denied")
+
+    monkeypatch.setattr(m.os, "link", boom)
+
+    with pytest.raises(PermissionError, match="link denied"):
+        store((b"mudlark",), job)
+
+    _assert_unfiled(job)
+    assert "LEDGER" not in capsys.readouterr().err
+
+
+def test_record_failure(job: MudlarkJob, capsys):
+    data = b"mudlark"
+    path, digest, byte_size = store((data,), job)
+
+    manifest = job.archive_root / job.case / "manifest.jsonl"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.mkdir()
+
+    entry = {
+        "case": job.case,
+        "name": job.name,
+        "source_name": job.source_name,
+        "retrieved_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+        "byte_size": byte_size,
+        "digest": digest,
+        "licence": job.licence,
+        "licence_url": str(job.licence_url),
+        "transport": job.source.transport,
+    }
+
+    with pytest.raises(IsADirectoryError):
+        record(entry, path, manifest)
+
+    assert path.read_bytes() == data
+    assert "LEDGER" not in capsys.readouterr().err
