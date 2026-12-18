@@ -1,6 +1,10 @@
 import hashlib
 import json
+import os
+import stat
 import sys
+import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +20,7 @@ console = Console(stderr=True, highlight=False)
 BASE_HEADERS = {"User-Agent": "GroundBureau-Mudlark/0.1 (research; @groundbureau.net)"}
 
 HASH_CHUNK_BYTES = 1024 * 1024
+ARCHIVE_SUFFIX = ".json"
 
 
 @dataclass(frozen=True)
@@ -77,8 +82,6 @@ def fetch(client: httpx.Client, src: HttpSource) -> tuple[str, bytes]:
         )
     )
 
-    print()
-
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError:
@@ -112,6 +115,7 @@ def filing_code(job: MudlarkJob) -> str:
     return f"gb--{job.case}//{job.name}"
 
 
+# Hash existing material
 def hash_file(path: Path) -> str:
     h = hashlib.sha256()
 
@@ -129,32 +133,77 @@ def verify_digest(path: Path, expected: str) -> VerificationResult:
     return Verified(path=path, digest=actual)
 
 
-def store(data: bytes, job: MudlarkJob) -> tuple[Path, str, int]:
-    digest = hashlib.sha256(data).hexdigest()
-    byte_size = len(data)
+def store(
+    chunks: Iterable[bytes], job: MudlarkJob, *, max_bytes: int | None = None
+) -> tuple[Path, str, int]:
+    if max_bytes is not None and max_bytes < 0:
+        raise ValueError("max_bytes cannot be negative")
 
-    path = job.archive_root / job.case / job.source_name / f"{digest}.json"
+    directory = job.archive_root / job.case / job.source_name
+    directory.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+    h = hashlib.sha256()
+    byte_size = 0
 
-    held = path.exists()
+    # Stage with archive so publication stays on one filesystem
+    stage = tempfile.NamedTemporaryFile(
+        "wb", dir=directory, prefix=".stage-", delete=False
+    )
+    stage_path = Path(stage.name)
 
-    if held:
-        if path.stat().st_size != byte_size:
-            raise RuntimeError(f"archive size mismatch: {path}")
+    try:
+        with stage:
+            for chunk in chunks:
+                n = len(chunk)
 
-        match verify_digest(path, digest):
-            case DigestMismatch(path=p, expected=exp, actual=act):
+                if max_bytes is not None and byte_size + n > max_bytes:
+                    raise ValueError(f"input exceeds {max_bytes} bytes")
+
+                if stage.write(chunk) != n:
+                    raise OSError(f"short write to {stage_path}")
+
+                h.update(chunk)
+                byte_size += n
+
+        # Determine permanent archival address once input is exhausted
+        digest = h.hexdigest()
+        path = directory / f"{digest}{ARCHIVE_SUFFIX}"
+
+        # Publish without replacing anything in custody
+        try:
+            os.link(stage_path, path)
+
+        except FileExistsError:
+            info = path.lstat()
+
+            if not stat.S_ISREG(info.st_mode):
                 raise RuntimeError(
-                    f"digest mismatch for {p}: expected {exp}, got {act}"
+                    f"archive entry is not a regular file: {path}"
+                ) from None
+
+            if info.st_size != byte_size:
+                raise RuntimeError(
+                    f"archive size mismatch for {path}: "
+                    f"expected {byte_size}, got {info.st_size}"
+                ) from None
+
+            result = verify_digest(path, digest)
+
+            if isinstance(result, DigestMismatch):
+                raise RuntimeError(
+                    f"digest mismatch for {result.path}: "
+                    f"expected {result.expected}, got {result.actual}"
                 )
 
-            case Verified():
-                pass
+            held = True
 
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        else:
+            held = False
+
+    finally:
+        stage_path.unlink(missing_ok=True)
+
+    timestamp = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
 
     title = " IN CUSTODY" if held else " ACQUISITION"
     status = "⊬ held" if held else "⊢ filed"
@@ -230,7 +279,7 @@ def main(cfg_path: Path) -> None:
         f"[bold]↓ touchdown. {len(data):,} bytes[/bold]",
     )
 
-    path, digest, byte_size = store(data, job)
+    path, digest, byte_size = store((data,), job)
 
     entry = enrich(
         job=job,

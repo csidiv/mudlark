@@ -36,7 +36,7 @@ def test_manifest_digest(job: MudlarkJob):
     source_ref = str(job.source.url)
     retrieved_at = datetime(2026, 1, 1, tzinfo=UTC)
 
-    path, digest, byte_size = store(data, job)
+    path, digest, byte_size = store((data,), job)
 
     entry = enrich(
         job=job,
@@ -61,10 +61,11 @@ def test_manifest_digest(job: MudlarkJob):
     assert path.stem == row["digest"]
 
 
+# Identical content retains address, regardless of chunk boundaries
 def test_same_payloads(job: MudlarkJob):
     data = b'{"items": []}'
 
-    first, _, _ = store(data, job)
+    first, digest, byte_size = store((data,), job)
 
     ts = 1_700_042_069
     os.utime(first, (ts, ts))
@@ -72,14 +73,12 @@ def test_same_payloads(job: MudlarkJob):
     # Old mtime for rewrite.
     old_ts = first.stat().st_mtime_ns
 
-    second, _, _ = store(data, job)
+    second = store(iter((data[:5], data[5:])), job)
 
-    assert first == second
+    assert second == (first, digest, byte_size)
     assert first.read_bytes() == data
-
-    new_ts = second.stat().st_mtime_ns
-
-    assert new_ts == old_ts, f"File's mtime has changed from {old_ts} to {new_ts}"
+    assert first.stat().st_mtime_ns == old_ts
+    assert list(first.parent.iterdir()) == [first]
 
 
 # Check later acquisition doesn't overwrite earlier one (diff bytes, diff addresses etc.).
@@ -87,8 +86,8 @@ def test_diff_payloads(job: MudlarkJob):
     a = b'{"level": 1}'
     b = b'{"level": 2}'
 
-    first, _, _ = store(a, job)
-    second, _, _ = store(b, job)
+    first, _, _ = store((a,), job)
+    second, _, _ = store((b,), job)
 
     assert first != second
     assert first.read_bytes() == a
@@ -119,16 +118,16 @@ def test_main(job: MudlarkJob, monkeypatch, capsys):
     assert row["source_ref"] == source_ref
     assert path.stem == row["digest"]
 
-    # Regression test for removed debug statements (expand to URL redaction
+    # Reg test for removed debug statements (expand to URL redaction
     # and auth request testing during when writing def resolve_auth).
     captured = capsys.readouterr()
-    output = captured.out + captured.err
 
-    assert repr(data) not in output
-    assert source_ref not in output
+    assert captured.out == ""
+    assert data.decode() not in captured.err
+    assert source_ref not in captured.err
 
 
-# Test for empty input keys, variable chunk sizes and multiple reads.
+# Hash files across read buf boundaries, inc. empty files.
 @pytest.mark.parametrize("n", SIZES)
 def test_hash_file(tmp_path, n: int):
     pattern = bytes(range(256))
@@ -140,8 +139,7 @@ def test_hash_file(tmp_path, n: int):
     assert hash_file(path) == hashlib.sha256(data).hexdigest()
 
 
-# Verification *should* be able to distinguish between intact data
-# and a mistmatch.
+# Verification compares content with expected identity.
 def test_verify_digest(tmp_path: Path):
     data = b"mudlark"
 
@@ -164,13 +162,35 @@ def test_verify_digest(tmp_path: Path):
     ),
 )
 def test_corrupt_dupe(job, corrupt, err):
-    path, _, _ = store(b"abc", job)
+    path, _, _ = store((b"abc",), job)
     path.write_bytes(corrupt)
 
     with pytest.raises(RuntimeError, match=err):
-        store(b"abc", job)
+        store((b"abc",), job)
 
     assert path.read_bytes() == corrupt
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    (
+        (),  # Empty input handling
+        (b"mudlark",),  # Single-chunk
+        (b"mud", b"lark"),  # Incremental consumption
+        (b"mud", b"", b"lark"),  # Empty chunks *shouldn't* terminate consumption
+    ),
+)
+def test_store_chunks(job: MudlarkJob, chunks: tuple[bytes, ...]):
+    data = b"".join(chunks)
+
+    path, digest, byte_size = store(iter(chunks), job)
+
+    assert path.read_bytes() == data
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert byte_size == len(data)
+    assert path.stem == digest
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_record(tmp_path):
@@ -194,3 +214,48 @@ def test_record(tmp_path):
 
     assert "local_path" not in first
     assert "local_path" not in second
+
+
+def test_interrupted_input(job: MudlarkJob):
+    def chunks():
+        yield b"mud"
+        raise OSError("source interrupted")
+
+    with pytest.raises(OSError, match="source interrupted"):
+        store(chunks(), job)
+
+    directory = job.archive_root / job.case / job.source_name
+
+    assert not list(directory.iterdir())
+
+
+# lstat reg test
+def test_symlink_dupe(job: MudlarkJob):
+    data = b"mudlark"
+    path, _, _ = store((data,), job)
+
+    target = path.with_name("target.bin")
+    path.rename(target)
+    path.symlink_to(target)
+
+    with pytest.raises(RuntimeError, match="not a regular file"):
+        store((data,), job)
+
+    assert path.is_symlink()
+    assert target.read_bytes() == data
+
+
+def test_max_bytes(job: MudlarkJob):
+    chunks = (b"abc", b"def")
+    directory = job.archive_root / job.case / job.source_name
+
+    with pytest.raises(ValueError, match="input exceeds"):
+        store(chunks, job, max_bytes=5)
+
+    assert not list(directory.iterdir())
+
+    path, _, byte_size = store(chunks, job, max_bytes=6)
+
+    assert byte_size == 6
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == b"abcdef"
