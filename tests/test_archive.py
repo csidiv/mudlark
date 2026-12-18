@@ -352,7 +352,7 @@ def test_http_failures(
     "headers",
     (
         {},
-        {"Content=Length": "6"},
+        {"Content-Length": "6"},
     ),
 )
 def test_http_download_limit(job: MudlarkJob, monkeypatch, headers):
@@ -375,3 +375,43 @@ def test_http_download_limit(job: MudlarkJob, monkeypatch, headers):
     _assert_unfiled(job)
 
     assert stream.closed
+
+
+def test_publish_failure(job: MudlarkJob, monkeypatch, capsys):
+    def boom(*_args, **_kwargs):
+        raise PermissionError("link denied")
+
+    monkeypatch.setattr(m.os, "link", boom)
+
+    with pytest.raises(PermissionError, match="link denied"):
+        store((b"mudlark",), job)
+
+    _assert_unfiled(job)
+    assert "LEDGER" not in capsys.readouterr().err
+
+
+def test_record_failure(job: MudlarkJob, capsys):
+    data = b"mudlark"
+    path, digest, byte_size = store((data,), job)
+
+    manifest = job.archive_root / job.case / "manifest.jsonl"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.mkdir()
+
+    entry = {
+        "case": job.case,
+        "name": job.name,
+        "source_name": job.source_name,
+        "retrieved_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+        "byte_size": byte_size,
+        "digest": digest,
+        "licence": job.licence,
+        "licence_url": str(job.licence_url),
+        "transport": job.source.transport,
+    }
+
+    with pytest.raises(IsADirectoryError):
+        record(entry, path, manifest)
+
+    assert path.read_bytes() == data
+    assert "LEDGER" not in capsys.readouterr().err
