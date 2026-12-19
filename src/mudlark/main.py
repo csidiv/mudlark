@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -7,23 +8,38 @@ import tempfile
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 from rich.console import Console
 from rich.text import Text
 
-from mudlark.config import HttpSource, MudlarkJob, load_config
+from mudlark.config import ArchiveName, HttpMethod, HttpSource, MudlarkJob, load_config
 
 console = Console(stderr=True, highlight=False)
 
 BASE_HEADERS = {"User-Agent": "GroundBureau-Mudlark/0.1 (research; @groundbureau.net)"}
 
-HASH_CHUNK_BYTES = 1024 * 1024
 STREAM_CHUNK_BYTES = 1024 * 1024
 
 ARCHIVE_SUFFIX = ".json"
+STAGE_PREFIX = ".stage-"
+SCHEMA_VERSION = 1
+
+# Refuse symlinks at open.
+OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 @dataclass(frozen=True)
@@ -39,7 +55,101 @@ class DigestMismatch:
     actual: str
 
 
+@dataclass(frozen=True)
+class Missing:
+    path: Path
+
+
+@dataclass(frozen=True)
+class Unsupported:
+    path: Path
+
+
+@dataclass(frozen=True)
+class SizeMismatch:
+    path: Path
+    expected: int
+    actual: int
+
+
+@dataclass(frozen=True)
+class Orphan:
+    path: Path
+
+
+@dataclass(frozen=True)
+class BadEntry:
+    line: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class Custody:
+    path: Path
+    digest: str
+    byte_size: int
+    held: bool
+
+
 type VerificationResult = Verified | DigestMismatch
+
+type ObjectFinding = Verified | Missing | Unsupported | SizeMismatch
+
+type Finding = ObjectFinding | Orphan | BadEntry
+
+
+class LedgerEntry(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+    )
+
+    schema_version: int
+    case: ArchiveName
+    name: str
+    source_name: ArchiveName
+
+    transport: Literal["http"]
+    method: HttpMethod
+    source_ref: AnyHttpUrl
+    retrieved_at: str
+
+    archive_key: str
+    digest: str = Field(pattern=r"[0-9a-f]{64}$")
+    byte_size: int = Field(ge=0)
+    held: bool
+
+    licence: str
+    licence_url: AnyHttpUrl
+
+    @field_validator("schema_version")
+    @classmethod
+    def supported_version(cls, v: int) -> int:
+        if v != SCHEMA_VERSION:
+            raise ValueError("unsupported schema version")
+
+        return v
+
+    @field_validator("retrieved_at")
+    @classmethod
+    def utc_timestamp(cls, v: str) -> str:
+        timestamp = datetime.fromisoformat(v)
+
+        if timestamp.utcoffset() != timedelta(0):
+            raise ValueError("retrieval timestamp must be UTC")
+
+        return v
+
+    @field_validator("source_ref", "licence_url")
+    @classmethod
+    def public_ref(cls, v: AnyHttpUrl) -> AnyHttpUrl:
+        if any(
+            part is not None for part in (v.username, v.password, v.query, v.fragment)
+        ):
+            raise ValueError("unsanitised URL")
+
+        return v
 
 
 # Capture retrival completion before archive publication.
@@ -76,6 +186,20 @@ def print_wrapped(prefix: str | Text, value: Text) -> None:
         )
 
 
+def public_ref(url: str) -> str:
+    parts = urlsplit(url)
+
+    return urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc.rsplit("@", 1)[-1],
+            parts.path,
+            "",
+            "",
+        )
+    )
+
+
 @contextmanager
 def fetch(
     client: httpx.Client,
@@ -109,13 +233,17 @@ def fetch(
         encoding = response.headers.get("Content-Encoding", "identity").lower()
 
         if encoding != "identity":
-            raise RuntimeError(f"unexpected content encoding: {encoding}")
+            raise RuntimeError("unexpected content encoding")
 
         length = response.headers.get("Content-Length")
-        expected_size = int(length) if length is not None else None
+
+        try:
+            expected_size = int(length) if length is not None else None
+        except ValueError:
+            raise ValueError("invalid Content-Length") from None
 
         yield (
-            str(response.url),
+            public_ref(str(response.url)),
             response.iter_bytes(chunk_size=STREAM_CHUNK_BYTES),
             expected_size,
         )
@@ -124,44 +252,105 @@ def fetch(
 def enrich(
     job: MudlarkJob,
     source_ref: str,
+    archive_key: str,
     digest: str,
     byte_size: int,
+    held: bool,
     retrieved_at: datetime,
 ) -> dict:
-    return {
-        "case": job.case,
-        "name": job.name,
-        "source_name": job.source_name,
-        "source_ref": source_ref,
-        "retrieved_at": retrieved_at.isoformat(),
-        "byte_size": byte_size,
-        "digest": digest,
-        "licence": job.licence,
-        "licence_url": str(job.licence_url),
-        "transport": job.source.transport,
-    }
+    src = job.source
+
+    if not isinstance(src, HttpSource):
+        raise NotImplementedError(f"unsupported transport: {src.transport}")
+
+    entry = LedgerEntry(
+        schema_version=SCHEMA_VERSION,
+        case=job.case,
+        name=job.name,
+        source_name=job.source_name,
+        transport=src.transport,
+        method=src.method,
+        source_ref=AnyHttpUrl(public_ref(source_ref)),
+        retrieved_at=retrieved_at.isoformat(),
+        archive_key=archive_key,
+        digest=digest,
+        byte_size=byte_size,
+        held=held,
+        licence=job.licence,
+        licence_url=AnyHttpUrl(public_ref(str(job.licence_url))),
+    )
+
+    return entry.model_dump(mode="json")
 
 
 def filing_code(job: MudlarkJob) -> str:
     return f"gb--{job.case}//{job.name}"
 
 
-# Hash existing material.
-def hash_file(path: Path) -> str:
-    h = hashlib.sha256()
+# Accept reallocated root, *not* redirected directories beneath.
+def archive_directory(root: Path, relative: Path) -> Path:
+    directory = root / relative
 
-    with path.open("rb") as source:
-        while chunk := source.read(HASH_CHUNK_BYTES):
-            h.update(chunk)
+    if directory.resolve() != root.resolve() / relative:
+        raise ValueError("redirected archive directory")
 
-    return h.hexdigest()
+    return directory
 
 
-def verify_digest(path: Path, expected: str) -> VerificationResult:
-    actual = hash_file(path)
-    if actual != expected:
-        return DigestMismatch(path=path, expected=expected, actual=actual)
-    return Verified(path=path, digest=actual)
+def manifest_path(job: MudlarkJob) -> Path:
+    directory = archive_directory(job.archive_root, Path(job.case))
+
+    return directory / "manifest.jsonl"
+
+
+def fsync_dir(path: Path) -> None:
+    if os.name == "nt":
+        return
+
+    fd = os.open(path, os.O_RDONLY)
+
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def check_object(
+    path: Path,
+    digest: str,
+    size: int | None = None,
+) -> ObjectFinding:
+    try:
+        fd = os.open(path, OPEN_FLAGS)
+
+    except FileNotFoundError:
+        return Missing(path)
+
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            return Unsupported(path)
+
+        raise
+
+    try:
+        info = os.fstat(fd)
+
+        if not stat.S_ISREG(info.st_mode):
+            return Unsupported(path)
+
+        if size is not None and info.st_size != size:
+            return SizeMismatch(path, size, info.st_size)
+
+        with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
+            actual = hashlib.file_digest(f, "sha256").hexdigest()
+
+    finally:
+        os.close(fd)
+
+    if actual != digest:
+        return DigestMismatch(path, digest, actual)
+
+    return Verified(path, actual)
 
 
 def store(
@@ -170,7 +359,7 @@ def store(
     *,
     max_bytes: int | None = None,
     expected_size: int | None = None,
-) -> tuple[Path, str, int]:
+) -> Custody:
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("max_bytes cannot be negative")
 
@@ -184,7 +373,10 @@ def store(
     ):
         raise ValueError(f"input exceeds {max_bytes} bytes")
 
-    directory = job.archive_root / job.case / job.source_name
+    directory = archive_directory(
+        job.archive_root,
+        Path(job.case) / job.source_name,
+    )
     directory.mkdir(parents=True, exist_ok=True)
 
     h = hashlib.sha256()
@@ -192,7 +384,10 @@ def store(
 
     # Stage with archive so publication stays on one filesystem.
     stage = tempfile.NamedTemporaryFile(
-        "wb", dir=directory, prefix=".stage-", delete=False
+        "wb",
+        dir=directory,
+        prefix=".stage-",
+        delete=False,
     )
     stage_path = Path(stage.name)
 
@@ -210,12 +405,14 @@ def store(
                 h.update(chunk)
                 byte_size += n
 
-        if expected_size is not None and byte_size != expected_size:
-            raise ValueError(
-                f"size mismatch: expected {expected_size}, got {byte_size}"
-            )
+            # No need to sync if material is incomplete.
+            if expected_size is not None and byte_size != expected_size:
+                raise ValueError(
+                    f"size mismatch: expected {expected_size}, got {byte_size}"
+                )
 
-        console.print(f"[bold]↓ touchdown. {byte_size:,} bytes[/bold]")
+            stage.flush()
+            os.fsync(stage.fileno())
 
         # Determine permanent archival address once input is exhausted.
         digest = h.hexdigest()
@@ -226,43 +423,83 @@ def store(
             os.link(stage_path, path)
 
         except FileExistsError:
-            info = path.lstat()
+            match check_object(path, digest, byte_size):
+                case Verified():
+                    held = True
 
-            if not stat.S_ISREG(info.st_mode):
-                raise RuntimeError(
-                    f"archive entry is not a regular file: {path}"
-                ) from None
+                case SizeMismatch(expected=exp, actual=act):
+                    raise RuntimeError(
+                        f"archive size mismatch got {path}: expected {exp}, got {act}"
+                    ) from None
 
-            if info.st_size != byte_size:
-                raise RuntimeError(
-                    f"archive size mismatch for {path}: "
-                    f"expected {byte_size}, got {info.st_size}"
-                ) from None
+                case DigestMismatch(expected=exp, actual=act):
+                    raise RuntimeError(
+                        f"digest mismatch for {path}: expected {exp}, got {act}"
+                    ) from None
 
-            result = verify_digest(path, digest)
+                case Unsupported():
+                    raise RuntimeError(
+                        f"archive entry is not a regular file: {path}"
+                    ) from None
 
-            if isinstance(result, DigestMismatch):
-                raise RuntimeError(
-                    f"digest mismatch for {result.path}: "
-                    f"expected {result.expected}, got {result.actual}"
-                ) from None
-
-            held = True
-
+                case Missing():
+                    raise RuntimeError(f"archive entry disappeared: {path}") from None
         else:
             held = False
 
     finally:
         stage_path.unlink(missing_ok=True)
 
+    fsync_dir(directory)
+
+    return Custody(path, digest, byte_size, held)
+
+
+def ledger_exists(manifest: Path) -> bool:
+    try:
+        info = manifest.lstat()
+    except FileNotFoundError:
+        return False
+
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"manifest is not a regular file: {manifest}")
+
+    return True
+
+
+def record(entry: dict, manifest: Path) -> None:
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+
+    ledger_exists(manifest)
+
+    line = (json.dumps(entry, allow_nan=False) + "\n").encode("utf-8")
+
+    with manifest.open("a+b") as f:
+        f.seek(0, os.SEEK_END)
+
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+
+            if f.read(1) != b"\n":
+                raise OSError("manifest has an unterminated final record")
+
+        f.write(line)
+        f.flush()
+        os.fsync(f.fileno())
+
+    fsync_dir(manifest.parent)
+
+
+def show_custody(job: MudlarkJob, c: Custody, retrieved_at: datetime) -> None:
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
 
-    title = " IN CUSTODY" if held else " ACQUISITION"
-    status = "⊬ held" if held else "⊢ filed"
+    title = " IN CUSTODY" if c.held else " ACQUISITION"
+    status = "⊬ held" if c.held else "⊢ filed"
 
     if console.is_terminal:
         title = title.ljust(max(16, console.width // 2))
 
+    console.print(f"[bold]↓ touchdown. {c.byte_size:,} bytes[/bold]")
     console.print()
     console.print(Text(title, style="reverse"))
     console.print("│")
@@ -274,28 +511,16 @@ def store(
 
     for label, value in (
         ("source", job.source_name),
-        ("sha256", f"{digest[:16]}…"),
-        ("size", f"{byte_size:,} B"),
+        ("sha256", f"{c.digest[:16]}…"),
+        ("size", f"{c.byte_size:,} B"),
     ):
         print_wrapped(f"│  {label:<10}", Text(value))
 
     console.print("│")
     console.print(f"└─ [bold]{status}[/bold]")
 
-    return path, digest, byte_size
 
-
-def record(entry: dict, path: Path, manifest: Path) -> None:
-    manifest.parent.mkdir(parents=True, exist_ok=True)
-
-    row = entry.copy()
-    row["local_path"] = str(path)
-
-    line = json.dumps(row)
-
-    with manifest.open("a", encoding="utf-8") as f:
-        f.write(line + "\n")
-
+def show_ledger(entry: dict, manifest: Path) -> None:
     title = " LEDGER //"
 
     if console.is_terminal:
@@ -307,13 +532,137 @@ def record(entry: dict, path: Path, manifest: Path) -> None:
 
     print_wrapped(
         Text.assemble("│  ", ("recorded", "bold"), "  "),
-        Text(path.name),
+        Text(Path(entry["archive_key"]).name),
     )
 
     print_wrapped(
         "└─ +1",
         Text(f" / {manifest}.", style="dim"),
     )
+
+
+def parse_entry(raw: bytes, job: MudlarkJob) -> LedgerEntry:
+    if not raw.endswith(b"\n"):
+        raise ValueError("unterminated record")
+
+    try:
+        entry = LedgerEntry.model_validate_json(raw.decode("utf-8"))
+
+    except UnicodeDecodeError:
+        raise ValueError("invalid UTF-8") from None
+
+    except ValidationError as e:
+        reason = "; ".join(
+            f"{'.'.join(map(str, err['loc']))}: {err['type']}"
+            for err in e.errors(include_input=False)
+        )
+
+        raise ValueError(reason) from None
+
+    if entry.case != job.case:
+        raise ValueError("case mismatch")
+
+    expected_key = f"{entry.case}/{entry.source_name}/{entry.digest}{ARCHIVE_SUFFIX}"
+
+    if entry.archive_key != expected_key:
+        raise ValueError("archive key mismatch")
+
+    return entry
+
+
+def verify_manifest(job: MudlarkJob) -> Iterator[Finding]:
+    checked: dict[tuple[Path, str, int], ObjectFinding] = {}
+    seen: set[Path] = set()
+
+    manifest = manifest_path(job)
+    case_dir = manifest.parent
+
+    f = manifest.open("rb") if ledger_exists(manifest) else BytesIO()
+
+    with f:
+        for n, raw in enumerate(f, 1):
+            try:
+                entry = parse_entry(raw, job)
+
+                directory = archive_directory(
+                    job.archive_root,
+                    Path(entry.case) / entry.source_name,
+                )
+
+            except ValueError as e:
+                yield BadEntry(n, str(e))
+                continue
+
+            path = directory / f"{entry.digest}{ARCHIVE_SUFFIX}"
+            seen.add(path)
+
+            ident = (path, entry.digest, entry.byte_size)
+
+            if ident not in checked:
+                checked[ident] = check_object(
+                    path,
+                    entry.digest,
+                    entry.byte_size,
+                )
+
+            yield checked[ident]
+
+    if not case_dir.exists():
+        return
+
+    for directory in sorted(case_dir.iterdir()):
+        if directory.is_symlink():
+            yield Unsupported(directory)
+            continue
+
+        if not directory.is_dir():
+            continue
+
+        for path in sorted(directory.glob(f"*{ARCHIVE_SUFFIX}")):
+            if path not in seen:
+                yield Orphan(path)
+
+
+def audit(cfg_path: Path) -> int:
+    job = load_config(cfg_path)
+    manifest = manifest_path(job)
+
+    complete = problems = 0
+    absent = not ledger_exists(manifest)
+
+    if absent:
+        console.print("no ledger on file")
+
+    console.print()
+
+    for finding in verify_manifest(job):
+        if isinstance(finding, Verified):
+            complete += 1
+            continue
+
+        console.print(finding)
+        problems += 1
+
+    title = " VERIFICATION"
+
+    if console.is_terminal:
+        title = title.ljust(max(16, console.width // 2))
+
+    console.print(Text(title, style="reverse"))
+
+    failed = bool(problems or absent)
+
+    status = "⊬ inspect" if failed else "⊢ verified"
+    summary = (
+        f"{complete:,} ok / {problems:,} findings" if failed else f"{complete:,} events"
+    )
+
+    print_wrapped(
+        Text.assemble("└─ ", (status, "bold"), "  "),
+        Text(summary, style="dim"),
+    )
+
+    return int(failed)
 
 
 def main(cfg_path: Path) -> None:
@@ -323,37 +672,67 @@ def main(cfg_path: Path) -> None:
     if not isinstance(src, HttpSource):
         raise NotImplementedError(f"unsupported transport: {src.transport}")
 
-    with httpx.Client(headers=BASE_HEADERS) as client:
-        with fetch(client, src) as (source_ref, chunks, expected_size):
-            timed = Timed(chunks)
+    manifest = manifest_path(job)
 
-            path, digest, byte_size = store(
-                timed,
-                job,
-                max_bytes=src.max_bytes,
-                expected_size=expected_size,
-            )
+    with (
+        httpx.Client(headers=BASE_HEADERS) as client,
+        fetch(client, src) as (source_ref, chunks, expected_size),
+    ):
+        timed = Timed(chunks)
+
+        custody = store(
+            timed,
+            job,
+            max_bytes=src.max_bytes,
+            expected_size=expected_size,
+        )
 
     retrieved_at = timed.retrieved_at
 
     if retrieved_at is None:
         raise RuntimeError("store returned without exhausting input")
 
+    show_custody(job, custody, retrieved_at)
+
     entry = enrich(
         job=job,
         source_ref=source_ref,
-        digest=digest,
-        byte_size=byte_size,
+        archive_key=custody.path.relative_to(job.archive_root).as_posix(),
+        digest=custody.digest,
+        byte_size=custody.byte_size,
+        held=custody.held,
         retrieved_at=retrieved_at,
     )
 
-    manifest = job.archive_root / job.case / "manifest.jsonl"
+    manifest = manifest_path(job)
 
-    record(entry, path, manifest)
+    try:
+        record(entry, manifest)
+
+    except OSError:
+        console.print()
+        console.print("object retained / ledger write uncertain")
+        console.print(Text(entry["archive_key"]))
+        raise
+
+    show_ledger(entry, manifest)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("Usage: python -m mudlark.main <config-path>")
+    try:
+        match sys.argv[1:]:
+            case ["verify", cfg]:
+                sys.exit(audit(Path(cfg)))
 
-    main(Path(sys.argv[1]))
+            case [cfg] if cfg != "verify":
+                main(Path(cfg))
+
+            case _:
+                sys.exit("Usage: python -m mudlark.main [verify] <config-path>")
+
+    except httpx.HTTPError:
+        # sys.exit(f"HTTP transfer failed: {type(e).__name__}")
+        raise
+
+    except ValidationError:
+        sys.exit("invalid configuration / ledger fields")
