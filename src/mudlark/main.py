@@ -152,7 +152,7 @@ class LedgerEntry(BaseModel):
         return v
 
 
-# Capture retrival completion before archive publication.
+# Capture retrieval completion before archive publication.
 class Timed:
     def __init__(self, chunks: Iterable[bytes]) -> None:
         self._chunks = chunks
