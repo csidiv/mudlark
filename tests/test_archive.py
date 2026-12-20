@@ -11,16 +11,14 @@ import pytest
 import mudlark.main as m
 from mudlark.config import HttpSource, MudlarkJob
 from mudlark.main import (
-    HASH_CHUNK_BYTES,
     DigestMismatch,
     Verified,
-    hash_file,
+    check_object,
     record,
     store,
-    verify_digest,
 )
 
-B = HASH_CHUNK_BYTES
+B = 1024 * 1024
 SIZES = [
     0,
     1,
@@ -32,7 +30,7 @@ SIZES = [
 
 
 class ChunkedByteStream(httpx.SyncByteStream):
-    def __init__(self, chunks: list[bytes], fail_at: int | None = None):
+    def __init__(self, chunks: tuple[bytes, ...], fail_at: int | None = None):
         self._chunks = chunks
         self._fail_at = fail_at
         self.closed = False
@@ -76,6 +74,7 @@ def _assert_unfiled(job: MudlarkJob) -> None:
 
 
 # Hash files across read buf boundaries, inc. empty files.
+# Now test_"check_object".
 @pytest.mark.parametrize("n", SIZES)
 def test_hash_file(tmp_path, n: int):
     pattern = bytes(range(256))
@@ -84,10 +83,13 @@ def test_hash_file(tmp_path, n: int):
     path = tmp_path / "object.bin"
     path.write_bytes(data)
 
-    assert hash_file(path) == hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
+
+    assert check_object(path, digest, n) == Verified(path, digest)
 
 
 # Verification compares content with expected identity.
+# Now test_"check_object".
 def test_verify_digest(tmp_path: Path):
     data = b"mudlark"
 
@@ -97,28 +99,34 @@ def test_verify_digest(tmp_path: Path):
     digest = hashlib.sha256(data).hexdigest()
     uh_oh = hashlib.sha256(b"uh_oh").hexdigest()
 
-    assert verify_digest(path, digest) == Verified(path, digest)
-    assert verify_digest(path, uh_oh) == DigestMismatch(path, uh_oh, digest)
+    assert check_object(path, digest) == Verified(path, digest)
+    assert check_object(path, uh_oh) == DigestMismatch(path, uh_oh, digest)
 
 
 # Identical content retains address, regardless of chunk boundaries
 def test_same_payloads(job: MudlarkJob):
     data = b'{"items": []}'
 
-    first, digest, byte_size = store((data,), job)
+    first = store((data,), job)
 
     ts = 1_700_042_069
-    os.utime(first, (ts, ts))
+    os.utime(first.path, (ts, ts))
 
     # Old mtime for rewrite.
-    old_ts = first.stat().st_mtime_ns
+    old_ts = first.path.stat().st_mtime_ns
 
     second = store(iter((data[:5], data[5:])), job)
 
-    assert second == (first, digest, byte_size)
-    assert first.read_bytes() == data
-    assert first.stat().st_mtime_ns == old_ts
-    assert list(first.parent.iterdir()) == [first]
+    assert first.path == second.path
+    assert first.digest == second.digest
+    assert first.byte_size == second.byte_size
+
+    assert not first.held
+    assert second.held
+
+    assert first.path.read_bytes() == data
+    assert first.path.stat().st_mtime_ns == old_ts
+    assert list(first.path.parent.iterdir()) == [first.path]
 
 
 # Check later acquisition doesn't overwrite earlier one (diff bytes, diff addresses etc.).
@@ -126,8 +134,8 @@ def test_diff_payloads(job: MudlarkJob):
     a = b'{"level": 1}'
     b = b'{"level": 2}'
 
-    first, _, _ = store((a,), job)
-    second, _, _ = store((b,), job)
+    first = store((a,), job).path
+    second = store((b,), job).path
 
     assert first != second
     assert first.read_bytes() == a
@@ -146,7 +154,7 @@ def test_diff_payloads(job: MudlarkJob):
     ),
 )
 def test_corrupt_dupe(job, corrupt, err):
-    path, _, _ = store((b"abc",), job)
+    path = store((b"abc",), job).path
     path.write_bytes(corrupt)
 
     with pytest.raises(RuntimeError, match=err):
@@ -168,36 +176,29 @@ def test_corrupt_dupe(job, corrupt, err):
 def test_store_chunks(job: MudlarkJob, chunks: tuple[bytes, ...]):
     data = b"".join(chunks)
 
-    path, digest, byte_size = store(iter(chunks), job)
+    c = store(iter(chunks), job)
 
-    assert path.read_bytes() == data
-    assert digest == hashlib.sha256(data).hexdigest()
-    assert byte_size == len(data)
-    assert path.stem == digest
-    assert list(path.parent.iterdir()) == [path]
+    assert c.path.read_bytes() == data
+    assert c.digest == hashlib.sha256(data).hexdigest()
+    assert c.byte_size == len(data)
+    assert c.path.stem == c.digest
+    assert list(c.path.parent.iterdir()) == [c.path]
 
 
 def test_record(tmp_path):
-    path = tmp_path / "object.json"
     manifest = tmp_path / "manifest.jsonl"
 
     first = {"retrieved_at": "2026-12-17T12:00:00+00:00"}
     second = {"retrieved_at": "2026-12-17T13:00:00+00:00"}
 
-    record(first, path, manifest)
-    record(second, path, manifest)
+    record(first, manifest)
+    record(second, manifest)
 
     rows = [
         json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
     ]
 
-    assert rows == [
-        {**first, "local_path": str(path)},
-        {**second, "local_path": str(path)},
-    ]
-
-    assert "local_path" not in first
-    assert "local_path" not in second
+    assert rows == [first, second]
 
 
 def test_interrupted_input(job: MudlarkJob):
@@ -214,7 +215,7 @@ def test_interrupted_input(job: MudlarkJob):
 # lstat reg test
 def test_symlink_dupe(job: MudlarkJob):
     data = b"mudlark"
-    path, _, _ = store((data,), job)
+    path = store((data,), job).path
 
     target = path.with_name("target.bin")
     path.rename(target)
@@ -236,11 +237,11 @@ def test_max_bytes(job: MudlarkJob):
 
     _assert_unfiled(job)
 
-    path, _, byte_size = store(chunks, job, max_bytes=6)
+    c = store(chunks, job, max_bytes=6)
 
-    assert byte_size == 6
-    assert list(path.parent.iterdir()) == [path]
-    assert path.read_bytes() == b"abcdef"
+    assert c.byte_size == 6
+    assert list(c.path.parent.iterdir()) == [c.path]
+    assert c.path.read_bytes() == b"abcdef"
 
 
 # Offline acquition path test; stubbed inputs.
@@ -271,9 +272,10 @@ def test_main(job: MudlarkJob, monkeypatch, capsys):
     after = datetime.now(UTC)
 
     manifest = job.archive_root / job.case / "manifest.jsonl"
-    row = json.loads(manifest.read_text(encoding="utf-8"))
+    lines = manifest.read_text(encoding="utf-8").splitlines()
+    row = json.loads(lines[-1])
 
-    path = Path(row["local_path"])
+    path = job.archive_root / row["archive_key"]
     retrieved_at = datetime.fromisoformat(row["retrieved_at"])
 
     assert path.read_bytes() == data
@@ -285,6 +287,10 @@ def test_main(job: MudlarkJob, monkeypatch, capsys):
 
     assert list(path.parent.iterdir()) == [path]
     assert stream.closed
+
+    assert row["schema_version"] == 1
+    assert row["method"] == src.method
+    assert row["archive_key"] == (f"{job.case}/{job.source_name}/{digest}.json")
 
     # Reg test for removed debug statements (expand to URL redaction
     # and auth request testing during when writing def resolve_auth).
@@ -392,26 +398,26 @@ def test_publish_failure(job: MudlarkJob, monkeypatch, capsys):
 
 def test_record_failure(job: MudlarkJob, capsys):
     data = b"mudlark"
-    path, digest, byte_size = store((data,), job)
+    c = store((data,), job)
+
+    src = job.source
+    assert isinstance(src, HttpSource)
 
     manifest = job.archive_root / job.case / "manifest.jsonl"
-    manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.mkdir()
 
-    entry = {
-        "case": job.case,
-        "name": job.name,
-        "source_name": job.source_name,
-        "retrieved_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
-        "byte_size": byte_size,
-        "digest": digest,
-        "licence": job.licence,
-        "licence_url": str(job.licence_url),
-        "transport": job.source.transport,
-    }
+    entry = m.enrich(
+        job=job,
+        source_ref=str(src.url),
+        archive_key=c.path.relative_to(job.archive_root).as_posix(),
+        digest=c.digest,
+        byte_size=c.byte_size,
+        held=c.held,
+        retrieved_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
 
-    with pytest.raises(IsADirectoryError):
-        record(entry, path, manifest)
+    with pytest.raises(OSError, match="manifest is not a regular file"):
+        record(entry, manifest)
 
-    assert path.read_bytes() == data
+    assert c.path.read_bytes() == data
     assert "LEDGER" not in capsys.readouterr().err

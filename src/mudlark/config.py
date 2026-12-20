@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
 HttpMethod = Literal["GET", "POST"]
 QueryValue = str | int | float | bool
@@ -31,6 +31,14 @@ class HttpSource(ConfigBase):
     # Cumulative decoded byte budget, per download.
     max_bytes: int = Field(default=1024**3, gt=0)
 
+    @field_validator("url")
+    @classmethod
+    def no_userinfo(cls, v: AnyHttpUrl) -> AnyHttpUrl:
+        if v.username or v.password:
+            raise ValueError("credentials in url are not recorded, use HEADERS")
+
+        return v
+
 
 # Local file acquisitions TBD.
 class FileSource(ConfigBase):
@@ -49,6 +57,11 @@ class MudlarkJob(ConfigBase):
     source: HttpSource | FileSource = Field(discriminator="transport")
 
     archive_root: Path
+
+    @field_validator("archive_root")
+    @classmethod
+    def expand_home(cls, v: Path) -> Path:
+        return v.expanduser()
 
 
 def load_config(path: str | Path) -> MudlarkJob:
