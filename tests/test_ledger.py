@@ -18,18 +18,18 @@ from mudlark.main import (
 
 
 def filed(job, data=b"mudlark", when=None):
-    c = store((data,), job)
+    custody = store((data,), job)
+
     entry = m.enrich(
-        job=job,
-        source_ref=str(job.source.url),
-        archive_key=c.path.relative_to(job.archive_root).as_posix(),
-        digest=c.digest,
-        byte_size=c.byte_size,
-        held=c.held,
-        retrieved_at=when or datetime.now(UTC),
+        job,
+        str(job.source.url),
+        custody,
+        when or datetime.now(UTC),
     )
+
     record(entry, m.manifest_path(job))
-    return c, entry
+
+    return custody, entry
 
 
 def findings(job):
@@ -111,9 +111,9 @@ def test_moved_root(job):
         {"source_ref": "https://user:pw@example.test/"},
         {"case": "other"},
         {"surprise": 1},
-        {"archive_key": "case/source/x.json"},
-        {"archive_key": "../elsewhere.json"},
-        {"archive_key": "/tmp/object.json"},
+        {"archive_key": "case/source/x.blob"},
+        {"archive_key": "../elsewhere.blob"},
+        {"archive_key": "/tmp/object.blob"},
     ),
 )
 def test_bad_apple(job, changes):
@@ -139,15 +139,17 @@ def test_garbage_line(job):
 
 def test_digest_traversal(job):
     filed(job)
+
     evil = "../" + "0" * 64
+
     edit_line(
         job,
         digest=evil,
-        archive_key=f"{job.case}/{job.source_name}/{evil}.json",
+        archive_key=f"{job.case}/{job.source_name}/{evil}{m.ARCHIVE_SUFFIX}",
     )
 
     kinds = {type(f) for f in findings(job)}
-    assert kinds == {Missing, Orphan}
+    assert kinds == {BadEntry, Orphan}
 
 
 def test_truncated_last_line(job):

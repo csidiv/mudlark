@@ -290,7 +290,9 @@ def test_main(job: MudlarkJob, monkeypatch, capsys):
 
     assert row["schema_version"] == 1
     assert row["method"] == src.method
-    assert row["archive_key"] == (f"{job.case}/{job.source_name}/{digest}.json")
+    assert row["archive_key"] == (
+        f"{job.case}/{job.source_name}/{digest}{m.ARCHIVE_SUFFIX}"
+    )
 
     # Reg test for removed debug statements (expand to URL redaction
     # and auth request testing during when writing def resolve_auth).
@@ -407,13 +409,10 @@ def test_record_failure(job: MudlarkJob, capsys):
     manifest.mkdir()
 
     entry = m.enrich(
-        job=job,
-        source_ref=str(src.url),
-        archive_key=c.path.relative_to(job.archive_root).as_posix(),
-        digest=c.digest,
-        byte_size=c.byte_size,
-        held=c.held,
-        retrieved_at=datetime(2026, 1, 1, tzinfo=UTC),
+        job,
+        str(src.url),
+        c,
+        datetime(2026, 1, 1, tzinfo=UTC),
     )
 
     with pytest.raises(OSError, match="manifest is not a regular file"):

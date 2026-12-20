@@ -40,10 +40,10 @@ class HttpSource(ConfigBase):
         return v
 
 
-# Local file acquisitions TBD.
 class FileSource(ConfigBase):
     transport: Literal["file"]
     path: Path
+    max_bytes: int | None = Field(default=None, gt=0)
 
 
 class MudlarkJob(ConfigBase):
