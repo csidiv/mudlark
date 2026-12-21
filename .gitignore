@@ -5,7 +5,7 @@ __pycache__/
 *.pyc
 *.egg-info/
 
-Tool caches
+# Tool caches
 .ruff_cache/
 .pytest_cache/
 .mypy_cache/
@@ -29,3 +29,8 @@ configs/
 docs/
 sandbox/
 
+# native/
+/native/
+
+# Investigation
+/study/
