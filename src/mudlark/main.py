@@ -35,6 +35,9 @@ from mudlark.config import (
     HttpSource,
     MudlarkJob,
     load_config,
+    clean_label,
+    local_name,
+    public_url,
 )
 
 console = Console(stderr=True, highlight=False)
@@ -155,37 +158,27 @@ class LedgerEntry(BaseModel):
 
     @field_validator("licence_url")
     @classmethod
-    def public_licence(cls, v: AnyHttpUrl) -> AnyHttpUrl:
-        if any(
-            part is not None
-            for part in (v.username, v.password, v.query, v.fragment)
-        ):
-            raise ValueError("unsanitised licence URL")
+    def public_licence(cls, value: AnyHttpUrl) -> AnyHttpUrl:
+        return public_url(value)
 
-        return v
+    @field_validator("name", "licence")
+    @classmethod
+    def valid_label(cls, value: str) -> str:
+        return clean_label(value)
 
     @model_validator(mode="after")
     def valid_source(self) -> Self:
-        ref = self.source_ref
-
         if self.transport == "http":
             if self.method is None:
                 raise ValueError("missing HTTP method")
 
-            url = AnyHttpUrl(ref)
-
-            if any(
-                part is not None
-                for part in (url.username, url.password, url.query, url.fragment)
-            ):
-                raise ValueError("unsanitised source URL")
+            public_url(AnyHttpUrl(self.source_ref))
 
         else:
             if self.method is not None:
                 raise ValueError("local source has an HTTP method")
 
-            if ref in {"", ".", ".."} or any(c in ref for c in "/\\\0"):
-                raise ValueError("invalid local filename")
+            local_name(self.source_ref)
 
         return self
 
