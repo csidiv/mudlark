@@ -189,7 +189,7 @@ class LedgerEntry(BaseModel):
 
         return self
 
-# Acquisition.
+# Acquisition
 class Timed:
     def __init__(self, chunks: Iterable[bytes]) -> None:
         self._chunks = chunks

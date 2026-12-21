@@ -76,7 +76,7 @@ def test_corrupt(job, damage, kind):
     assert isinstance(finding, kind)
 
 
-# Identity / portability tests.
+# Identity / portability tests
 def test_repeated_events(job):
     t = datetime(2026, 1, 1, tzinfo=UTC)
     first, _ = filed(job, when=t)
@@ -101,7 +101,7 @@ def test_moved_root(job):
     assert findings(job) == [Verified(moved / entry["archive_key"], c.digest)]
 
 
-# Malformed ledger checks.
+# Malformed ledger checks
 @pytest.mark.parametrize(
     "changes",
     (
@@ -195,3 +195,44 @@ def test_audit_exit_code(job, monkeypatch):
 
     c.path.write_bytes(b"x")
     assert m.audit(Path("job.yaml")) == 1
+
+# Combo checks
+@pytest.mark.parametrize(
+    ("transport", "method", "ref", "valid"),
+    (
+        ("http", "GET", "https://example.org/readings", True),
+        ("http", "POST", "https://example.org/readings", True),
+        ("file", None, "delivery.zip", True),
+        ("file", "GET", "delivery.zip", False),
+        ("http", None, "https://example.org/readings", False),
+        ("http", "GET", "delivery.zip", False),
+        ("file", None, "https://example.org/readings", False),
+        ("http", "GET", "https://example.org/a?key=secret", False),
+        ("file", None, "../delivery.zip", False),
+    ),
+)
+def test_ledger_source(transport, method, ref, valid):
+    digest = "a" * 64
+
+    row = {
+        "schema_version": 1,
+        "case": "demo",
+        "name": "delivery",
+        "source_name": "ea",
+        "transport": transport,
+        "method": method,
+        "source_ref": ref,
+        "retrieved_at": "2026-01-01T00:00:00+00:00",
+        "archive_key": f"demo/ea/{digest}.blob",
+        "digest": digest,
+        "byte_size": 1,
+        "held": False,
+        "licence": "OGL-UK-3.0",
+        "licence_url": "https://example.org/licence",
+    }
+
+    if valid:
+        assert m.LedgerEntry.model_validate(row).source_ref == ref
+    else:
+        with pytest.raises(ValueError):
+            m.LedgerEntry.model_validate(row)

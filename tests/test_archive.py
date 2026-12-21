@@ -244,7 +244,7 @@ def test_max_bytes(job: MudlarkJob):
     assert c.path.read_bytes() == b"abcdef"
 
 
-# Offline acquition path test; stubbed inputs.
+# Offline acquition path test, stubbed inputs
 def test_main(job: MudlarkJob, monkeypatch, capsys):
     src = job.source
     assert isinstance(src, HttpSource)
