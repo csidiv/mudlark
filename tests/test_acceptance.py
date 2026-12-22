@@ -6,14 +6,13 @@ import subprocess
 import sys
 import zipfile
 from datetime import UTC, datetime
-from pathlib import Path
 
 import httpx
 import pytest
 import yaml
 
 import mudlark.main as m
-import mudlark.cli as cli
+from mudlark import cli
 from mudlark.config import FileSource, load_config
 
 

@@ -3,8 +3,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-import mudlark.cli as cli
 import mudlark.main as m
+from mudlark import cli
 from mudlark.main import (
     BadEntry,
     DigestMismatch,
