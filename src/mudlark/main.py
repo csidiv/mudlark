@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import stat
-import sys
 import tempfile
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
@@ -17,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import (
+    AfterValidator,
     AnyHttpUrl,
     BaseModel,
     ConfigDict,
@@ -27,7 +27,6 @@ from pydantic import (
     model_validator,
 )
 from rich.console import Console
-from rich.text import Text
 
 from mudlark.config import (
     ArchiveName,
@@ -35,7 +34,7 @@ from mudlark.config import (
     HttpMethod,
     HttpSource,
     MudlarkJob,
-    load_config,
+    PublicUrl,
     clean_label,
     local_name,
     public_url,
@@ -152,7 +151,7 @@ class LedgerEntry(BaseModel):
     held: bool
 
     licence: str
-    licence_url: AnyHttpUrl
+    licence_url: PublicUrl | None = None
 
     @field_validator("schema_version")
     @classmethod
@@ -171,11 +170,6 @@ class LedgerEntry(BaseModel):
             raise ValueError("retrieval timestamp must be UTC")
 
         return v
-
-    @field_validator("licence_url")
-    @classmethod
-    def public_licence(cls, value: AnyHttpUrl) -> AnyHttpUrl:
-        return public_url(value)
 
     @field_validator("name", "licence")
     @classmethod
@@ -239,9 +233,9 @@ def fetch(
         if response.status_code != 200:
             raise RuntimeError(f"HTTP request failed: {response.status_code}")
 
-        encoding = response.headers.get("Content-Encoding", "identity").lower()
+        encoding = response.headers.get("Content-Encoding", "identity")
 
-        if encoding.strip().lower != "identity":
+        if encoding.strip().lower() != "identity":
             raise RuntimeError("unexpected content encoding")
 
         length = response.headers.get("Content-Length")
@@ -397,7 +391,7 @@ def store(
 
     h = hashlib.sha256()
     byte_size = 0
-    custody = 0
+    custody: Custody | None = None
 
     stage = tempfile.NamedTemporaryFile(
         "wb",
@@ -516,7 +510,7 @@ def enrich(
         byte_size=c.byte_size,
         held=c.held,
         licence=job.licence,
-        licence_url=AnyHttpUrl(public_ref(str(job.licence_url))),
+        licence_url=job.licence_url,
     )
 
     return entry.model_dump(mode="json")
@@ -621,7 +615,7 @@ def verify_manifest(root: Path, case: str) -> Iterator[Finding]:
 
         for path in sorted(directory.iterdir()):
             if path.name.startswith(STAGE_PREFIX):
-                yield StaleStage
+                yield StaleStage(path)
 
             elif path.name.endswith(ARCHIVE_SUFFIX) and path not in seen:
                 yield Orphan(path)
@@ -676,7 +670,7 @@ def audit(root: Path, case: str) -> dict:
 
 def run(job: MudlarkJob) -> dict:
     manifest = manifest_path(job.archive_root, job.case)
-    custody = None
+    custody: Custody | None = None
 
     try:
         with open_source(job.source) as (source_ref, chunks, expected_size):

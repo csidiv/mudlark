@@ -2,7 +2,8 @@ from pathlib import Path
 from typing import Annotated, Literal, Self
 
 import yaml
-from pydantic import(
+from pydantic import (
+    AfterValidator,
     AnyHttpUrl,
     BaseModel,
     ConfigDict,
@@ -48,6 +49,8 @@ def public_url(value: AnyHttpUrl) -> AnyHttpUrl:
 
     return value
 
+PublicUrl = Annotated[AnyHttpUrl, AfterValidator(public_url)]
+
 def local_name(value: str) -> str:
     clean_label(value)
 
@@ -59,7 +62,7 @@ def local_name(value: str) -> str:
 class HttpSource(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     transport: Literal["http"]
-    url: AnyHttpUrl
+    url: PublicUrl
     method: HttpMethod = "GET"
     params: dict[str, str | int | float | bool] = Field(default_factory=dict)
     timeout_s: float = Field(default=30.0, gt=0, allow_inf_nan=False)
@@ -84,7 +87,7 @@ class MudlarkJob(BaseModel):
     name: str
     source_name: ArchiveName
     licence: str
-    licence_url: AnyHttpUrl
+    licence_url: PublicUrl | None = None
     archive_root: Path
     source: Annotated[HttpSource | FileSource, Field(discriminator="transport")]
 
@@ -93,12 +96,6 @@ class MudlarkJob(BaseModel):
     @classmethod
     def valid_label(cls, value: str) -> str:
         return clean_label(value)
-
-    @field_validator("licence_url")
-    @classmethod
-    def valid_licence(cls, value: AnyHttpUrl) -> AnyHttpUrl:
-        return public_url(value)
-
 
 def load_config(path: Path) -> MudlarkJob:
     try:

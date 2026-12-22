@@ -426,7 +426,6 @@ def test_invalid_licence_url(job, url):
         "name",
         "source_name",
         "licence",
-        "licence_url",
         "archive_root",
         "source",
     ),
@@ -443,6 +442,15 @@ def test_missing_field(job, field):
     assert errors[0]["loc"] == (field,)
     assert errors[0]["type"] == "missing"
 
+def test_optional_licence_url(job):
+    data = job.model_dump()
+    del data["licence_url"]
+
+    assert MudlarkJob.model_validate(data).licence_url is None
+
+    data["licence_url"] = None
+
+    assert MudlarkJob.model_validate(data).licence_url is None
 
 @pytest.mark.parametrize(
     "field",
