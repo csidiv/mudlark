@@ -28,10 +28,7 @@ def args() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mudlark",
         description="a general purpose utility for people who dig",
-        epilog=(
-            "ground bureau / research & development, "
-            "for the independent acquisition and distribution of findings"
-        ),
+        epilog="ground-bureau / research & development",
     )
 
     parser.add_argument(
@@ -52,7 +49,7 @@ def args() -> argparse.ArgumentParser:
 
     collect.add_argument("--json", action="store_true")
 
-    verify = commands.add_parser("verify", help="check collection against the ledger")
+    verify = commands.add_parser("verify", help="check the collection against the ledger")
 
     verify.add_argument(
         "--archive-root",
@@ -66,8 +63,8 @@ def args() -> argparse.ArgumentParser:
 
     probe = commands.add_parser(
         "probe",
-        help="take the inventory of a ZIP",
-        description="identify the contents of a ZIP without extracting them to disk"
+        help="inspect the contents of a ZIP",
+        description="identify the individual files within a ZIP without extracting them to disk"
     )
 
     probe.add_argument(
