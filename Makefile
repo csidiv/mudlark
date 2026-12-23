@@ -20,4 +20,4 @@ install: probe
 	install -Dm755 build/mudlark-probe "$(DESTDIR)$(PREFIX)/bin/mudlark-probe"
 
 clean:
-	rm -f build/mudlark-probe
+	$(RM) build/mudlark-probe
