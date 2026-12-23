@@ -2,10 +2,6 @@
 
 A general purpose utility for people who dig.
 
-<p align="center">
-<img src="./assets/NeverGiveUpDiggingForDiamonds.jpg" alt="Never Give Up / Digging for Diamonds" width="325" />
-</p>
-
 mudlark is a small command-line collection tool for researchers, artists and investigative practitioners working with digital source material.
 
 Originally developed for the acquisition of environmental survey data, it collects local files and HTTP responses into a portable archive, maintaining a record of each encounter with the source.
@@ -38,6 +34,9 @@ The following assumes you're working from the repository root.
 ```sh
 mudlark collect --config examples/quahog.yaml
 ```
+<p align="center">
+<img src="./assets/quahogledger.png" alt="quahog.yaml(PROOF!)" width="500" />
+</p>
 
 ```sh
 mudlark verify --archive-root sandbox/archive --case demo
@@ -78,6 +77,10 @@ make install
 ```sh
 mudlark probe delivery.zip
 ```
+<p align="center">
+<img src="./assets/probe.png" alt="mudlark-probe(PROOF!)" width="500" />
+</p>
+
 All three commands accept `--json` for complete member inventory and digests.
 
 ## In Development
