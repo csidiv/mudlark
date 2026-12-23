@@ -96,5 +96,12 @@ Longer-term development concerns resource histories, curatorial export and the p
 
 [Performance Measurements](bench/)
 
+## Licence
+
+[MIT](LICENSE)
+
+
 ---
+
+
 ground-bureau / research & development

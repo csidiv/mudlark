@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "a command-line research tool for collecting, preserving and tracing the origins of found digital material"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license = ["LICENSE"]
 dependencies = [
     "httpx>=0.28.1",
     "pydantic>=2.13.5",
