@@ -13,7 +13,7 @@ from mudlark.config import (
 )
 
 URL = "https://example.test/measurements"
-JOBS = Path("configs/jobs/babylon")
+EXAMPLES = Path("examples")
 
 
 def write_job(path, source, name="test-job"):
@@ -285,13 +285,19 @@ def test_independent_params(tmp_path):
     assert b.source.params == {}
 
 
-@pytest.mark.parametrize("name", ("orford", "snape"))
-def test_existing_jobs(name):
-    job = load_config(JOBS / f"{name}.yaml")
+@pytest.mark.parametrize(
+    ("name", "transport"),
+    (
+        ("quahog", HttpSource),
+        ("cultural-exchange", FileSource),
+    ),
+)
+def test_existing_jobs(name, transport):
+    job = load_config(EXAMPLES / f"{name}.yaml")
 
     assert isinstance(job, MudlarkJob)
-    assert isinstance(job.source, HttpSource)
-    assert job.case == "babylon-build-it-so"
+    assert isinstance(job.source, transport)
+    assert job.case == name
     assert not job.archive_root.is_absolute()
 
 
