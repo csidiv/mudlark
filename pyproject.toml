@@ -27,14 +27,14 @@ dev = [
 
 
 [tool.uv.build-backend]
-include = [
-    "/native/**",
-    "/Makefile",
-    "/LICENSE",
-    "/examples/**",
+source-include = [
+    "native/**",
+    "Makefile",
+    "LICENSE",
+    "examples/**",
     "/tests/**",
-    "/bench/**",
-    "/assets/**",
+    "bench/**",
+    "assets/**",
     "/uv.lock",
 ]
 
