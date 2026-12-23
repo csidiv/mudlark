@@ -15,6 +15,7 @@ def cli(*args, env=None):
         capture_output=True,
         text=True,
         env=env,
+        check=False,
         timeout=15,
     )
 
@@ -144,6 +145,7 @@ def test_closed_pipe(tmp_path):
             ],
             stdout=writer,
             stderr=subprocess.PIPE,
+            check=False,
             timeout=10,
         )
 
