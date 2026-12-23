@@ -16,7 +16,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import (
-    AfterValidator,
     AnyHttpUrl,
     BaseModel,
     ConfigDict,
