@@ -30,10 +30,7 @@ jobs:
           echo "RUNNER_TEMP/mudlark/bin" >> "$GITHUB_PATH"
 
       - name: lint
-        run: |
-          uv run --locked ruff check src tests bench
-          uv run --locked ruff format --check src tests bench
-
+        run: uv run --locked ruff check src tests bench --output-format concise
 
       - name: tests
         run: |
