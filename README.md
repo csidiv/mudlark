@@ -91,6 +91,7 @@ All three commands accept `--json` for complete member inventory and digests.
 
 Longer-term development concerns resource histories, curatorial export and the preservation of research trails, allowing material to be traced back thorugh the circumstances of its discovery.
 
-[Performance measurements](bench/)
+[Performance Measurements](bench/)
+
 ---
 ground-bureau / research & development
