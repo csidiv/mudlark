@@ -20,7 +20,7 @@ jobs:
       - name: dependencies
         run:  |
           sudo apt-get update
-          sudo apt-get install y g++ make pkg-config libarchive-dev libssl-dev
+          sudo apt-get install -y g++ make pkg-config libarchive-dev libssl-dev
           uv python install 3.12
           uv sync --locked --python 3.12
 
