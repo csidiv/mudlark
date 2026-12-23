@@ -34,6 +34,7 @@ include = [
     "/examples/**",
     "/tests/**",
     "/bench/**",
+    "/assets/**"
     "/uv.lock",
 ]
 
