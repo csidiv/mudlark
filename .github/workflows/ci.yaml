@@ -26,8 +26,9 @@ jobs:
 
       - name: native
         run: |
-          make install PREFIX="$RUNNER_TEMP/mudlark"
-          echo "RUNNER_TEMP/mudlark/bin" >> "$GITHUB_PATH"
+          make probe
+          test -x build/mudlark-probe
+          echo "$PWD/build" >> "$GITHUB_PATH"
 
       - name: lint
         run: uv run --locked ruff check src tests bench --output-format concise
