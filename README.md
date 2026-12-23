@@ -2,8 +2,8 @@
 
 A general purpose utility for people who dig.
 
-<p align="centre">
-<img src="./assets/NeverGiveUpDiggingForDiamonds.jpg" alt="Never Give Up / Digging for Diamonds" width="600" />
+<p align="center">
+<img src="./assets/NeverGiveUpDiggingForDiamonds.jpg" alt="Never Give Up / Digging for Diamonds" width="325" />
 </p>
 
 mudlark is a small command-line collection tool for researchers, artists and investigative practitioners working with digital source material.
