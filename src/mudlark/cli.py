@@ -143,6 +143,9 @@ def fail(message: str, detail: str = "", code: int = 1) -> int:
 
     return code
 
+def shown(name: str) -> str:
+    return name if name.isprintable() else ascii(name)[1:-1]
+
 def receipt(entry: dict) -> None:
     status = "held" if entry["held"] else "filed"
     heading("LEDGER")
@@ -229,7 +232,7 @@ def probe_archive(path: Path, machine: bool) -> int:
     binary = shutil.which("mudlark-probe")
 
     if binary is None:
-        return fail("probe not installed", "make install")
+        return fail("probe not installed", "make install, and check ~/.local/bin is on PATH")
 
     result = subprocess.run(
         [binary, str(path)],
@@ -281,11 +284,11 @@ def probe_archive(path: Path, machine: bool) -> int:
 
     heading("CONTENTS")
 
-    out.print(Text(f" {ascii(path.name)[1:-1]}", style="dim"))
+    out.print(Text(f" {shown(path.name)}", style="dim"))
     out.print()
 
     for position, entry in enumerate(entries, 1):
-        name = ascii(entry["name"])[1:-1]
+        name = shown(entry["name"])
         digest = short_digest(entry["digest"])
         size = entry["byte_size"]
 
