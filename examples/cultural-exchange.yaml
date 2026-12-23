@@ -1,0 +1,12 @@
+case: cultural-exchange
+name: alleged-arabic-broadcast-of-family-guy
+source_name: the-continuator
+
+licence: "Unspecified"
+licence_url: null
+
+archive_root: sandbox/archive
+
+source:
+  transport: file
+  path: sandbox/inbox/alleged-family-guy-arabic-dub.mp4

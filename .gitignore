@@ -4,28 +4,28 @@ __pycache__/
 *.py[cod]
 *.pyc
 *.egg-info/
-
-Tool caches
+# Tool caches
 .ruff_cache/
 .pytest_cache/
 .mypy_cache/
 .basedpyright/
-
 # Build artefacts
 /build/
 /dist/
-
+*.laz
+*.las
 # Local configuration
 .env
 .env.*
-!.env.example
-
-# Notebook checkpoints
-.ipynb_checkpoints/
-**/.ipynb_checkpoints/
-
-# Local evidence / not ready
+# Scripting / eval
+sandbox/
+scripts/
+study/
+inbox/
+# Private research / research artefacts
 configs/
 docs/
-sandbox/
-
+*.blob
+.stage-*
+*.tif
+*.tiff

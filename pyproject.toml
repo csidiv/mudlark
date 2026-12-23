@@ -1,34 +1,52 @@
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
 [project]
 name = "mudlark"
 version = "0.1.0"
-description = "Environmental data acquisition, archival and provenance tooling"
+description = "a command-line research tool for collecting, preserving and tracing the origins of found digital material"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
-    "beautifulsoup4>=4.15.0",
     "httpx>=0.28.1",
-    "playwright>=1.62.0",
     "pydantic>=2.13.5",
-    "pydantic-settings>=2.15.0",
     "pyyaml>=6.0.3",
-    "requests>=2.34.2",
     "rich>=15.0.0",
+]
+
+[project.scripts]
+mudlark = "mudlark.cli:main"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=8",
+    "ruff>=0.9",
+]
+
+
+[tool.uv.build-backend]
+source-include = [
+    "native/**",
+    "Makefile",
+    "LICENSE",
+    "examples/**",
+    "/tests/**",
+    "bench/**",
+    "assets/**",
+    "/uv.lock",
 ]
 
 [tool.basedpyright]
 venvPath = "."
 venv = ".venv"
 
-[build-system]
-requires = ["uv_build>=0.13.8,<0.14.0"]
-build-backend = "uv_build"
+[tool.ruff]
+target-version = "py312"
+line-length = 88
 
-[dependency-groups]
-dev = [
-    "ipykernel>=7.3.0",
-    "jupyter>=1.1.1",
-    "marimo>=0.24.2",
-    "pyright>=1.1.414",
-    "pytest>=9.2.0",
-    "ruff>=0.17.8",
-]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

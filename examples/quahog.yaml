@@ -1,0 +1,22 @@
+case: quahog
+name: "water levels in providence, rhode island"
+source_name: noaa
+
+licence: "Public Domain"
+licence_url: https://oceanservice.noaa.gov.about/faq.html
+
+archive_root: sandbox/archive
+
+source:
+  transport: http
+  url: https://api.tidesandcurrents.noaa.gov/api/prod/datagetter
+  params:
+    station: "8454000"
+    product: water_level
+    begin_date: "20260101"
+    end_date: "20260102"
+    datum: MSL
+    time_zone: gmt
+    units: metric
+    format: json
+    application: mudlark

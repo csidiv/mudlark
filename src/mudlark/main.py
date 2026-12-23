@@ -3,15 +3,15 @@ import hashlib
 import json
 import os
 import stat
-import sys
 import tempfile
 from collections.abc import Generator, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -20,13 +20,24 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
+    model_validator,
 )
 from rich.console import Console
-from rich.text import Text
 
-from mudlark.config import ArchiveName, HttpMethod, HttpSource, MudlarkJob, load_config
+from mudlark.config import (
+    ArchiveName,
+    FileSource,
+    HttpMethod,
+    HttpSource,
+    MudlarkJob,
+    PublicUrl,
+    clean_label,
+    local_name,
+    public_url,
+)
 
 console = Console(stderr=True, highlight=False)
 
@@ -34,12 +45,21 @@ BASE_HEADERS = {"User-Agent": "GroundBureau-Mudlark/0.1 (research; @groundbureau
 
 STREAM_CHUNK_BYTES = 1024 * 1024
 
-ARCHIVE_SUFFIX = ".json"
+ARCHIVE_SUFFIX = ".blob"
 STAGE_PREFIX = ".stage-"
 SCHEMA_VERSION = 1
 
-# Refuse symlinks at open.
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+CASE_NAME = TypeAdapter(ArchiveName)
+
+
+@dataclass(frozen=True)
+class Custody:
+    path: Path
+    digest: str
+    byte_size: int
+    held: bool
 
 
 @dataclass(frozen=True)
@@ -82,20 +102,29 @@ class BadEntry:
     line: int
     reason: str
 
-
 @dataclass(frozen=True)
-class Custody:
+class StaleStage:
     path: Path
-    digest: str
-    byte_size: int
-    held: bool
 
+class RetainedError(RuntimeError):
+    def __init__(self, key: str):
+        self.key = key
+        super().__init__(f"object retained / audit required / {key}")
+
+class AppendUncertain(RetainedError):
+    def __init__(self, key: str):
+        super().__init__(key)
+        self.args = (f"ledger append uncertain / audit required / {key}",)
 
 type VerificationResult = Verified | DigestMismatch
 
-type ObjectFinding = Verified | Missing | Unsupported | SizeMismatch
+type ObjectFinding = (
+    Verified | DigestMismatch | Missing | Unsupported | SizeMismatch
+)
 
-type Finding = ObjectFinding | Orphan | BadEntry
+type Finding = ObjectFinding | Orphan | BadEntry | StaleStage
+
+type SourceStream = tuple[str, Iterator[bytes], int | None]
 
 
 class LedgerEntry(BaseModel):
@@ -110,18 +139,18 @@ class LedgerEntry(BaseModel):
     name: str
     source_name: ArchiveName
 
-    transport: Literal["http"]
-    method: HttpMethod
-    source_ref: AnyHttpUrl
+    transport: Literal["http", "file"]
+    method: HttpMethod | None
+    source_ref: str
     retrieved_at: str
 
     archive_key: str
-    digest: str = Field(pattern=r"[0-9a-f]{64}$")
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     byte_size: int = Field(ge=0)
     held: bool
 
     licence: str
-    licence_url: AnyHttpUrl
+    licence_url: PublicUrl | None = None
 
     @field_validator("schema_version")
     @classmethod
@@ -141,18 +170,28 @@ class LedgerEntry(BaseModel):
 
         return v
 
-    @field_validator("source_ref", "licence_url")
+    @field_validator("name", "licence")
     @classmethod
-    def public_ref(cls, v: AnyHttpUrl) -> AnyHttpUrl:
-        if any(
-            part is not None for part in (v.username, v.password, v.query, v.fragment)
-        ):
-            raise ValueError("unsanitised URL")
+    def valid_label(cls, value: str) -> str:
+        return clean_label(value)
 
-        return v
+    @model_validator(mode="after")
+    def valid_source(self) -> Self:
+        if self.transport == "http":
+            if self.method is None:
+                raise ValueError("missing HTTP method")
 
+            public_url(AnyHttpUrl(self.source_ref))
 
-# Capture retrieval completion before archive publication.
+        else:
+            if self.method is not None:
+                raise ValueError("local source has an HTTP method")
+
+            local_name(self.source_ref)
+
+        return self
+
+# Acquisition
 class Timed:
     def __init__(self, chunks: Iterable[bytes]) -> None:
         self._chunks = chunks
@@ -161,29 +200,6 @@ class Timed:
     def __iter__(self) -> Iterator[bytes]:
         yield from self._chunks
         self.retrieved_at = datetime.now(UTC)
-
-
-# Keep wrapped values inside slip.
-def print_wrapped(prefix: str | Text, value: Text) -> None:
-    if isinstance(prefix, str):
-        prefix = Text(prefix)
-
-    if not console.is_terminal:
-        console.print(Text.assemble(prefix, value), soft_wrap=True)
-        return
-
-    continuation = "│" if prefix.plain.startswith("│") else " "
-    continuation = continuation.ljust(prefix.cell_len)
-
-    width = max(1, console.width - prefix.cell_len)
-
-    for i, line in enumerate(value.wrap(console, width, overflow="fold")):
-        console.print(
-            Text.assemble(
-                prefix if i == 0 else continuation,
-                line,
-            )
-        )
 
 
 def public_ref(url: str) -> str:
@@ -204,43 +220,31 @@ def public_ref(url: str) -> str:
 def fetch(
     client: httpx.Client,
     src: HttpSource,
-) -> Generator[tuple[str, Iterator[bytes], int | None], None, None]:
-    console.print(f"→ request     {src.method}")
-
-    with ExitStack() as stack:
-        with console.status("digging", spinner="bouncingBall"):
-            response = stack.enter_context(
-                client.stream(
-                    src.method,
-                    str(src.url),
-                    params=src.params or None,
-                    headers={"Accept-Encoding": "identity"},
-                    timeout=src.timeout_s,
-                    follow_redirects=src.follow_redirects,
-                )
-            )
-
-        console.print(
-            Text.assemble(
-                f"← response     {response.status_code}",
-                (f" / {response.http_version}", "dim"),
-            )
-        )
-
+) -> Generator[SourceStream, None, None]:
+    with client.stream(
+        src.method,
+        str(src.url),
+        params=src.params or None,
+        headers={"Accept-Encoding": "identity"},
+        timeout=src.timeout_s,
+        follow_redirects=src.follow_redirects,
+    ) as response:
         if response.status_code != 200:
             raise RuntimeError(f"HTTP request failed: {response.status_code}")
 
-        encoding = response.headers.get("Content-Encoding", "identity").lower()
+        encoding = response.headers.get("Content-Encoding", "identity")
 
-        if encoding != "identity":
+        if encoding.strip().lower() != "identity":
             raise RuntimeError("unexpected content encoding")
 
         length = response.headers.get("Content-Length")
 
-        try:
-            expected_size = int(length) if length is not None else None
-        except ValueError:
-            raise ValueError("invalid Content-Length") from None
+        if length is not None and not(
+            length.isascii() and length.isdecimal()
+        ):
+            raise ValueError("invalid Content-Length")
+
+        expected_size = int(length) if length is not None else None
 
         yield (
             public_ref(str(response.url)),
@@ -249,45 +253,48 @@ def fetch(
         )
 
 
-def enrich(
-    job: MudlarkJob,
-    source_ref: str,
-    archive_key: str,
-    digest: str,
-    byte_size: int,
-    held: bool,
-    retrieved_at: datetime,
-) -> dict:
-    src = job.source
+@contextmanager
+def open_local(
+    src: FileSource,
+) -> Generator[SourceStream, None, None]:
+    path = src.path.expanduser()
+    fd = os.open(path, OPEN_FLAGS)
 
-    if not isinstance(src, HttpSource):
-        raise NotImplementedError(f"unsupported transport: {src.transport}")
+    try:
+        info = os.fstat(fd)
 
-    entry = LedgerEntry(
-        schema_version=SCHEMA_VERSION,
-        case=job.case,
-        name=job.name,
-        source_name=job.source_name,
-        transport=src.transport,
-        method=src.method,
-        source_ref=AnyHttpUrl(public_ref(source_ref)),
-        retrieved_at=retrieved_at.isoformat(),
-        archive_key=archive_key,
-        digest=digest,
-        byte_size=byte_size,
-        held=held,
-        licence=job.licence,
-        licence_url=AnyHttpUrl(public_ref(str(job.licence_url))),
-    )
+        if stat.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(path)
 
-    return entry.model_dump(mode="json")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            chunks = iter(partial(f.read, STREAM_CHUNK_BYTES), b"")
+
+            yield path.name, chunks, info.st_size
+
+    finally:
+        os.close(fd)
 
 
-def filing_code(job: MudlarkJob) -> str:
-    return f"gb--{job.case}//{job.name}"
+@contextmanager
+def open_source(
+    src: HttpSource | FileSource,
+) -> Generator[SourceStream, None, None]:
+    if isinstance(src, HttpSource):
+        with(
+            httpx.Client(headers=BASE_HEADERS) as client,
+            fetch(client, src) as source,
+        ):
+            yield source
+
+    else:
+        with open_local(src) as source:
+            yield source
 
 
-# Accept reallocated root, *not* redirected directories beneath.
+# Filesystem operations
 def archive_directory(root: Path, relative: Path) -> Path:
     directory = root / relative
 
@@ -297,8 +304,9 @@ def archive_directory(root: Path, relative: Path) -> Path:
     return directory
 
 
-def manifest_path(job: MudlarkJob) -> Path:
-    directory = archive_directory(job.archive_root, Path(job.case))
+def manifest_path(root: Path, case: str) -> Path:
+    case = CASE_NAME.validate_python(case)
+    directory = archive_directory(root, Path(case))
 
     return directory / "manifest.jsonl"
 
@@ -377,84 +385,96 @@ def store(
         job.archive_root,
         Path(job.case) / job.source_name,
     )
+
     directory.mkdir(parents=True, exist_ok=True)
 
     h = hashlib.sha256()
     byte_size = 0
+    custody: Custody | None = None
 
-    # Stage with archive so publication stays on one filesystem.
     stage = tempfile.NamedTemporaryFile(
         "wb",
         dir=directory,
-        prefix=".stage-",
+        prefix=STAGE_PREFIX,
         delete=False,
     )
+
     stage_path = Path(stage.name)
 
     try:
-        with stage:
-            for chunk in chunks:
-                n = len(chunk)
-
-                if max_bytes is not None and byte_size + n > max_bytes:
-                    raise ValueError(f"input exceeds {max_bytes} bytes")
-
-                if stage.write(chunk) != n:
-                    raise OSError(f"short write to {stage_path}")
-
-                h.update(chunk)
-                byte_size += n
-
-            # No need to sync if material is incomplete.
-            if expected_size is not None and byte_size != expected_size:
-                raise ValueError(
-                    f"size mismatch: expected {expected_size}, got {byte_size}"
-                )
-
-            stage.flush()
-            os.fsync(stage.fileno())
-
-        # Determine permanent archival address once input is exhausted.
-        digest = h.hexdigest()
-        path = directory / f"{digest}{ARCHIVE_SUFFIX}"
-
-        # Publish without replacing anything in custody.
         try:
-            os.link(stage_path, path)
+            with stage:
+                for chunk in chunks:
+                    n = len(chunk)
 
-        except FileExistsError:
-            match check_object(path, digest, byte_size):
-                case Verified():
-                    held = True
+                    if max_bytes is not None and byte_size + n > max_bytes:
+                        raise ValueError(f"input exceeds {max_bytes} bytes")
 
-                case SizeMismatch(expected=exp, actual=act):
-                    raise RuntimeError(
-                        f"archive size mismatch got {path}: expected {exp}, got {act}"
-                    ) from None
+                    if stage.write(chunk) != n:
+                        raise OSError(f"short write to {stage_path}")
 
-                case DigestMismatch(expected=exp, actual=act):
-                    raise RuntimeError(
-                        f"digest mismatch for {path}: expected {exp}, got {act}"
-                    ) from None
+                    h.update(chunk)
+                    byte_size += n
 
-                case Unsupported():
-                    raise RuntimeError(
-                        f"archive entry is not a regular file: {path}"
-                    ) from None
+                if expected_size is not None and byte_size != expected_size:
+                    raise ValueError(
+                        f"size mismatch: expected {expected_size}, got {byte_size}"
+                    )
 
-                case Missing():
-                    raise RuntimeError(f"archive entry disappeared: {path}") from None
-        else:
-            held = False
+                stage.flush()
+                os.fsync(stage.fileno())
 
-    finally:
-        stage_path.unlink(missing_ok=True)
+            digest = h.hexdigest()
+            path = directory / f"{digest}{ARCHIVE_SUFFIX}"
 
-    fsync_dir(directory)
+            try:
+                os.link(stage_path, path)
 
-    return Custody(path, digest, byte_size, held)
+            except FileExistsError:
+                match check_object(path, digest, byte_size):
+                    case Verified():
+                        held = True
+
+                    case SizeMismatch(expected=exp, actual=act):
+                        raise RuntimeError(
+                            f"archive size mismatch for {path}: expected {exp}, got {act}"
+                        ) from None
+
+                    case DigestMismatch(expected=exp, actual=act):
+                        raise RuntimeError(
+                            f"digest mismatch for {path}: expected {exp}, got {act}"
+                        ) from None
+
+                    case Unsupported():
+                        raise RuntimeError(
+                            "archive entry is not a regular file: {path}"
+                        ) from None
+
+                    case Missing():
+                        raise RuntimeError(
+                            "archive entry disappeared: {path}"
+                        ) from None
+            else:
+                held = False
+
+            custody = Custody(path, digest, byte_size, held)
+
+        finally:
+            stage_path.unlink(missing_ok=True)
+
+        fsync_dir(directory)
+
+    except OSError as exc:
+        if custody is not None:
+            key = custody.path.relative_to(job.archive_root).as_posix()
+            raise RetainedError(key) from exc
+
+        raise
+
+    return custody
 
 
+# Ledger
 def ledger_exists(manifest: Path) -> bool:
     try:
         info = manifest.lstat()
@@ -465,6 +485,34 @@ def ledger_exists(manifest: Path) -> bool:
         raise OSError(f"manifest is not a regular file: {manifest}")
 
     return True
+
+
+def enrich(
+    job: MudlarkJob,
+    source_ref: str,
+    c: Custody,
+    retrieved_at: datetime,
+) -> dict:
+    src = job.source
+
+    entry = LedgerEntry(
+        schema_version=SCHEMA_VERSION,
+        case=job.case,
+        name=job.name,
+        source_name=job.source_name,
+        transport=src.transport,
+        method=src.method if isinstance(src, HttpSource) else None,
+        source_ref=source_ref,
+        retrieved_at=retrieved_at.isoformat(),
+        archive_key=c.path.relative_to(job.archive_root).as_posix(),
+        digest=c.digest,
+        byte_size=c.byte_size,
+        held=c.held,
+        licence=job.licence,
+        licence_url=job.licence_url,
+    )
+
+    return entry.model_dump(mode="json")
 
 
 def record(entry: dict, manifest: Path) -> None:
@@ -483,86 +531,31 @@ def record(entry: dict, manifest: Path) -> None:
             if f.read(1) != b"\n":
                 raise OSError("manifest has an unterminated final record")
 
-        f.write(line)
+        if f.write(line) != len(line):
+            raise OSError("short ledger write")
+
         f.flush()
         os.fsync(f.fileno())
 
     fsync_dir(manifest.parent)
 
 
-def show_custody(job: MudlarkJob, c: Custody, retrieved_at: datetime) -> None:
-    timestamp = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
-
-    title = " IN CUSTODY" if c.held else " ACQUISITION"
-    status = "⊬ held" if c.held else "⊢ filed"
-
-    if console.is_terminal:
-        title = title.ljust(max(16, console.width // 2))
-
-    console.print(f"[bold]↓ touchdown. {c.byte_size:,} bytes[/bold]")
-    console.print()
-    console.print(Text(title, style="reverse"))
-    console.print("│")
-
-    print_wrapped("│  ", Text(filing_code(job), style="bold"))
-    print_wrapped("│  ", Text(timestamp, style="bold"))
-
-    console.print("│")
-
-    for label, value in (
-        ("source", job.source_name),
-        ("sha256", f"{c.digest[:16]}…"),
-        ("size", f"{c.byte_size:,} B"),
-    ):
-        print_wrapped(f"│  {label:<10}", Text(value))
-
-    console.print("│")
-    console.print(f"└─ [bold]{status}[/bold]")
-
-
-def show_ledger(entry: dict, manifest: Path) -> None:
-    title = " LEDGER //"
-
-    if console.is_terminal:
-        half = max(16, console.width // 2)
-        title = " LEDGER".ljust(half - 3) + "// "
-
-    console.print()
-    console.print(Text(title, style="reverse"))
-
-    print_wrapped(
-        Text.assemble("│  ", ("recorded", "bold"), "  "),
-        Text(Path(entry["archive_key"]).name),
-    )
-
-    print_wrapped(
-        "└─ +1",
-        Text(f" / {manifest}.", style="dim"),
-    )
-
-
-def parse_entry(raw: bytes, job: MudlarkJob) -> LedgerEntry:
+def parse_entry(raw: bytes, case: str) -> LedgerEntry:
     if not raw.endswith(b"\n"):
         raise ValueError("unterminated record")
 
     try:
-        entry = LedgerEntry.model_validate_json(raw.decode("utf-8"))
+        entry = LedgerEntry.model_validate_json(raw)
 
-    except UnicodeDecodeError:
-        raise ValueError("invalid UTF-8") from None
+    except ValidationError:
+        raise ValueError("invalid ledger fields") from None
 
-    except ValidationError as e:
-        reason = "; ".join(
-            f"{'.'.join(map(str, err['loc']))}: {err['type']}"
-            for err in e.errors(include_input=False)
-        )
-
-        raise ValueError(reason) from None
-
-    if entry.case != job.case:
+    if entry.case != case:
         raise ValueError("case mismatch")
 
-    expected_key = f"{entry.case}/{entry.source_name}/{entry.digest}{ARCHIVE_SUFFIX}"
+    expected_key = (
+        f"{entry.case}/{entry.source_name}/{entry.digest}{ARCHIVE_SUFFIX}"
+    )
 
     if entry.archive_key != expected_key:
         raise ValueError("archive key mismatch")
@@ -570,11 +563,12 @@ def parse_entry(raw: bytes, job: MudlarkJob) -> LedgerEntry:
     return entry
 
 
-def verify_manifest(job: MudlarkJob) -> Iterator[Finding]:
+# Verification
+def verify_manifest(root: Path, case: str) -> Iterator[Finding]:
     checked: dict[tuple[Path, str, int], ObjectFinding] = {}
     seen: set[Path] = set()
 
-    manifest = manifest_path(job)
+    manifest = manifest_path(root, case)
     case_dir = manifest.parent
 
     f = manifest.open("rb") if ledger_exists(manifest) else BytesIO()
@@ -582,15 +576,15 @@ def verify_manifest(job: MudlarkJob) -> Iterator[Finding]:
     with f:
         for n, raw in enumerate(f, 1):
             try:
-                entry = parse_entry(raw, job)
+                entry = parse_entry(raw, case)
 
                 directory = archive_directory(
-                    job.archive_root,
+                    root,
                     Path(entry.case) / entry.source_name,
                 )
 
-            except ValueError as e:
-                yield BadEntry(n, str(e))
+            except ValueError as exc:
+                yield BadEntry(n, str(exc))
                 continue
 
             path = directory / f"{entry.digest}{ARCHIVE_SUFFIX}"
@@ -618,121 +612,100 @@ def verify_manifest(job: MudlarkJob) -> Iterator[Finding]:
         if not directory.is_dir():
             continue
 
-        for path in sorted(directory.glob(f"*{ARCHIVE_SUFFIX}")):
-            if path not in seen:
+        for path in sorted(directory.iterdir()):
+            if path.name.startswith(STAGE_PREFIX):
+                yield StaleStage(path)
+
+            elif path.name.endswith(ARCHIVE_SUFFIX) and path not in seen:
                 yield Orphan(path)
 
+def audit(root: Path, case: str) -> dict:
+    manifest = manifest_path(root, case)
 
-def audit(cfg_path: Path) -> int:
-    job = load_config(cfg_path)
-    manifest = manifest_path(job)
+    exists = ledger_exists(manifest)
+    empty = exists and manifest.stat().st_size == 0
 
-    complete = problems = 0
-    absent = not ledger_exists(manifest)
+    events = 0
+    objects: set[Path] = set()
+    findings = []
 
-    if absent:
-        console.print("no ledger on file")
+    if not exists:
+        findings.append({"kind": "missing-ledger"})
 
-    console.print()
+    elif empty:
+        findings.append({"kind": "empty-ledger"})
 
-    for finding in verify_manifest(job):
+    for finding in verify_manifest(root, case):
         if isinstance(finding, Verified):
-            complete += 1
+            events += 1
+            objects.add(finding.path)
             continue
 
-        console.print(finding)
-        problems += 1
+        if isinstance(finding, BadEntry):
+            findings.append(
+                {
+                    "kind": "bad-entry",
+                    "line": finding.line,
+                    "reasoning": finding.reason,
+                }
+            )
 
-    title = " VERIFICATION"
+            continue
 
-    if console.is_terminal:
-        title = title.ljust(max(16, console.width // 2))
-
-    console.print(Text(title, style="reverse"))
-
-    failed = bool(problems or absent)
-
-    status = "⊬ inspect" if failed else "⊢ verified"
-    summary = (
-        f"{complete:,} ok / {problems:,} findings" if failed else f"{complete:,} events"
-    )
-
-    print_wrapped(
-        Text.assemble("└─ ", (status, "bold"), "  "),
-        Text(summary, style="dim"),
-    )
-
-    return int(failed)
-
-
-def main(cfg_path: Path) -> None:
-    job = load_config(cfg_path)
-    src = job.source
-
-    if not isinstance(src, HttpSource):
-        raise NotImplementedError(f"unsupported transport: {src.transport}")
-
-    manifest = manifest_path(job)
-
-    with (
-        httpx.Client(headers=BASE_HEADERS) as client,
-        fetch(client, src) as (source_ref, chunks, expected_size),
-    ):
-        timed = Timed(chunks)
-
-        custody = store(
-            timed,
-            job,
-            max_bytes=src.max_bytes,
-            expected_size=expected_size,
+        findings.append(
+            {
+                "kind": type(finding).__name__,
+                "key": finding.path.relative_to(root).as_posix(),
+            }
         )
 
-    retrieved_at = timed.retrieved_at
+    return {
+        "case": case,
+        "ok": events > 0 and not findings,
+        "events": events,
+        "objects": len(objects),
+        "findings": findings,
+    }
 
-    if retrieved_at is None:
-        raise RuntimeError("store returned without exhausting input")
+def run(job: MudlarkJob) -> dict:
+    manifest = manifest_path(job.archive_root, job.case)
+    custody: Custody | None = None
 
-    show_custody(job, custody, retrieved_at)
+    try:
+        with open_source(job.source) as (source_ref, chunks, expected_size):
+            timed = Timed(chunks)
 
-    entry = enrich(
-        job=job,
-        source_ref=source_ref,
-        archive_key=custody.path.relative_to(job.archive_root).as_posix(),
-        digest=custody.digest,
-        byte_size=custody.byte_size,
-        held=custody.held,
-        retrieved_at=retrieved_at,
-    )
+            custody = store(
+                timed,
+                job,
+                max_bytes=job.source.max_bytes,
+                expected_size=expected_size,
+            )
 
-    manifest = manifest_path(job)
+        if timed.retrieved_at is None:
+            raise RuntimeError("store returned without exhausting input")
+
+        entry = enrich(
+            job=job,
+            source_ref=source_ref,
+            c=custody,
+            retrieved_at=timed.retrieved_at,
+        )
+
+    except RetainedError:
+        raise
+
+    except(OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
+        if custody is not None:
+            key = custody.path.relative_to(job.archive_root).as_posix()
+            raise RetainedError(key) from exc
+
+        raise
 
     try:
         record(entry, manifest)
 
-    except OSError:
-        console.print()
-        console.print("object retained / ledger write uncertain")
-        console.print(Text(entry["archive_key"]))
-        raise
+    except(OSError, ValueError) as exc:
+        raise AppendUncertain(entry["archive_key"]) from exc
 
-    show_ledger(entry, manifest)
-
-
-if __name__ == "__main__":
-    try:
-        match sys.argv[1:]:
-            case ["verify", cfg]:
-                sys.exit(audit(Path(cfg)))
-
-            case [cfg] if cfg != "verify":
-                main(Path(cfg))
-
-            case _:
-                sys.exit("Usage: python -m mudlark.main [verify] <config-path>")
-
-    except httpx.HTTPError:
-        # sys.exit(f"HTTP transfer failed: {type(e).__name__}")
-        raise
-
-    except ValidationError:
-        sys.exit("invalid configuration / ledger fields")
+    return entry
