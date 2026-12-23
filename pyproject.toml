@@ -39,6 +39,13 @@ source-include = [
     "assets/**",
     "/uv.lock",
 ]
+source-exclude = [
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".coverage",
+    ".DS_Store",
+]
 
 [tool.basedpyright]
 venvPath = "."
