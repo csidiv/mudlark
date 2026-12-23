@@ -9,6 +9,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .basedpyright/
+.coverage
 # Build artefacts
 /build/
 /dist/
